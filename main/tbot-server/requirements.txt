@@ -45,4 +45,4 @@ portalocker==3.2.0
 Jinja2==3.1.6
 pydantic>=2.0.0
 vosk==0.3.45; python_version < "3.11"
-vosk==0.3.44; python_version >= "3.11"
+vosk==0.3.45; python_version >= "3.11"
