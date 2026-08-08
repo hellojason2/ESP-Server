@@ -300,22 +300,49 @@ export function validateAssetListResponse(payload) {
   return payload;
 }
 
+function _getProp(obj, keys, defaultValue = '') {
+  for (let i = 0; i < keys.length; i++) {
+    const val = obj[keys[i]];
+    if (val !== undefined && val !== null) {
+      return val;
+    }
+  }
+  return defaultValue;
+}
+
 export function normalizeVisualAsset(raw) {
   const r = raw || {};
-  const compatibilityMetadata = r.compatibility_metadata ?? r.compatibilityMetadata ?? null;
-  const metadata = compatibilityMetadata && typeof compatibilityMetadata === 'object'
-    ? compatibilityMetadata
-    : {};
-  const versionId = r.version_id ?? r.versionId ?? '';
+  const compatibilityMetadata = _getProp(r, ['compatibility_metadata', 'compatibilityMetadata'], null);
+  const metadata = (compatibilityMetadata && typeof compatibilityMetadata === 'object') ? compatibilityMetadata : {};
+  const versionId = _getProp(r, ['version_id', 'versionId'], '');
+
   return {
-    assetId: r.id ?? r.assetId ?? '', assetKey: r.asset_key ?? r.assetKey ?? '', category: r.category ?? '', title: r.title ?? '',
-    versionId, versionIdentity: versionId, version: Number(r.version ?? 0), profile: r.profile ?? '', storagePath: r.storage_path ?? r.storagePath ?? '',
-    url: r.url ?? '', sha256: r.sha256 ?? '', mimeType: r.mime_type ?? r.mimeType ?? '', bytes: Number(r.bytes ?? 0), width: Number(r.width ?? 0), height: Number(r.height ?? 0),
-    publicationState: r.publication_state ?? r.publicationState ?? 'draft', usageCount: Number(r.usage_count ?? r.usageCount ?? 0),
+    assetId: _getProp(r, ['id', 'assetId'], ''),
+    assetKey: _getProp(r, ['asset_key', 'assetKey'], ''),
+    category: _getProp(r, ['category'], ''),
+    title: _getProp(r, ['title'], ''),
+    versionId,
+    versionIdentity: versionId,
+    version: Number(_getProp(r, ['version'], 0)),
+    profile: _getProp(r, ['profile'], ''),
+    storagePath: _getProp(r, ['storage_path', 'storagePath'], ''),
+    url: _getProp(r, ['url'], ''),
+    sha256: _getProp(r, ['sha256'], ''),
+    mimeType: _getProp(r, ['mime_type', 'mimeType'], ''),
+    bytes: Number(_getProp(r, ['bytes'], 0)),
+    width: Number(_getProp(r, ['width'], 0)),
+    height: Number(_getProp(r, ['height'], 0)),
+    publicationState: _getProp(r, ['publication_state', 'publicationState'], 'draft'),
+    usageCount: Number(_getProp(r, ['usage_count', 'usageCount'], 0)),
     compatibilityMetadata,
-    codec: metadata.codec ?? '', fps: Number(metadata.fps ?? 0), durationMs: Number(metadata.durationMs ?? metadata.duration_ms ?? 0),
-    frameCount: Number(metadata.frameCount ?? metadata.frame_count ?? 0), rect: metadata.rect ?? null, chromaKey: metadata.chromaKey ?? metadata.chroma_key ?? null,
+    codec: _getProp(metadata, ['codec'], ''),
+    fps: Number(_getProp(metadata, ['fps'], 0)),
+    durationMs: Number(_getProp(metadata, ['durationMs', 'duration_ms'], 0)),
+    frameCount: Number(_getProp(metadata, ['frameCount', 'frame_count'], 0)),
+    rect: _getProp(metadata, ['rect'], null),
+    chromaKey: _getProp(metadata, ['chromaKey', 'chroma_key'], null),
   };
+};
 }
 
 export default {

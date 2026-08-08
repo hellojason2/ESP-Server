@@ -173,309 +173,310 @@ class GoogleLiveAudioBridge:
             return 0
         return audioop.rms(pcm_bytes, 2)
 
+    async def _handle_transcript_event(self, event):
+        transcript_text = event.get("text")
+        if transcript_text is None:
+            return False
+        self.logger.bind(tag="GoogleLive").info(
+            "Google Live transcript source={} chars={}",
+            event.get("source") or "unknown",
+            len(transcript_text),
+        )
+        if event.get("source") == "user":
+            if await self._maybe_handle_user_transcript_intent(transcript_text):
+                return True
+            await self._maybe_trigger_transcript_barge_in(transcript_text)
+        if event.get("source") == "model":
+            if self._should_drop_lesson_model_output("transcript"):
+                return True
+            self._record_model_transcript(transcript_text)
+            if self._is_lesson_prompt_output_allowed():
+                return True
+            if self._is_unsafe_model_output(transcript_text):
+                await self._block_unsafe_model_output(transcript_text)
+                return True
+            if await self._judge_flags_unsafe_output(transcript_text):
+                await self._block_unsafe_model_output(transcript_text)
+                return True
+            if (
+                self._should_drop_blocked_model_event("transcript")
+                or self._is_stale_response_event()
+            ):
+                return True
+        if self._should_send_llm_state(event):
+            await self._send_llm_message(transcript_text)
+            return True
+        if event.get("source") == "model":
+            await self._send_emotion_message(transcript_text)
+        await self._send_display_message(transcript_text)
+        return True
+
+    async def _handle_audio_start_event(self, event):
+        origin_generation = event.get("response_generation")
+        if not isinstance(origin_generation, int):
+            origin_generation = self._response_id_getter()
+        self._model_response_generation = origin_generation
+        if self._should_drop_lesson_model_output("audio_start"):
+            self._active_response_id = origin_generation
+            self._mark_active_response_cancelled()
+            return True
+        if self._moderation_block_active:
+            self._active_response_id = self._response_id_getter()
+            self._mark_active_response_cancelled()
+            return True
+        if self._should_drop_blocked_model_event("audio_start"):
+            return True
+        if self._block_model_output_until_user_ack:
+            self._active_response_id = self._response_id_getter()
+            self._mark_active_response_cancelled()
+            return True
+        if time.monotonic() < self._suppress_audio_until:
+            self._active_response_id = self._response_id_getter()
+            self._mark_active_response_cancelled()
+            return True
+        event_generation = event.get("response_generation")
+        self._active_response_id = event_generation if isinstance(event_generation, int) else origin_generation
+        self._model_response_generation = self._active_response_id
+        self._locally_cancelled_response_ids.discard(self._active_response_id)
+        if len(self._locally_cancelled_response_ids) > 20:
+            self._locally_cancelled_response_ids = set(
+                sorted(self._locally_cancelled_response_ids)[-10:]
+            )
+        session = getattr(self.conn, "_music_session", None)
+        if session is not None:
+            streaming_started = getattr(session, "frame_index", 0) > 0
+            already_paused = (
+                hasattr(session, "is_paused") and session.is_paused()
+            )
+            if streaming_started and not already_paused:
+                try:
+                    if hasattr(session, "pause"):
+                        session.pause()
+                        self.logger.bind(tag="GoogleLive").info(
+                            "music_auto_paused trigger=audio_start_overlap frame_index={}",
+                            session.frame_index,
+                        )
+                except Exception as exc:
+                    self.logger.bind(tag="GoogleLive").warning(
+                        "music_auto_pause_at_audio_start failed: {}", exc
+                    )
+        self.conn.google_live_audio_out_started_at = time.monotonic()
+        self._output_preroll_sent = False
+        self._output_chunk_count = 0
+        self._output_byte_count = 0
+        self.logger.bind(tag="GoogleLive").info("Google Live audio_start")
+        await self._send_tts_message("start")
+        return True
+
+    async def _handle_audio_chunk_event(self, event, event_type):
+        audio_bytes = event.get("audio")
+        if audio_bytes is None:
+            return False
+        if self._should_drop_lesson_model_output(event_type):
+            return True
+        if self._moderation_block_active:
+            return True
+        if self._should_drop_blocked_model_event(event_type):
+            return True
+        if self._is_stale_response_event():
+            self.logger.bind(tag="GoogleLive").info(
+                "model_output_chunk_dropped reason=stale_response_id old={} current={}",
+                self._active_response_id,
+                self._response_id_getter(),
+            )
+            return True
+        self._output_chunk_count += 1
+        self._output_byte_count += len(audio_bytes)
+        self._log_first_audio_out_latency()
+        self._record_turn_first_audio_latency()
+        await self._send_binary_audio_message(
+            audio_bytes,
+            audio_format=event.get("audio_format"),
+            mime_type=event.get("mime_type"),
+        )
+        return True
+
+    async def _handle_audio_end_event(self, event_type):
+        if self._should_drop_lesson_model_output(event_type):
+            self._reset_output_encoder()
+            self._active_response_id = None
+            self.conn.google_live_audio_out_started_at = None
+            self._clear_lesson_prompt_output_gate()
+            return True
+        if self._moderation_block_active:
+            self._moderation_block_active = False
+            self._reset_output_encoder()
+            self._active_response_id = None
+            self._clear_lesson_prompt_output_gate()
+            return True
+        if self._block_model_output_until_user_ack:
+            self._reset_output_encoder()
+            self._active_response_id = None
+            self._waiting_for_interrupted_audio_end = False
+            self._clear_lesson_prompt_output_gate()
+            self._log_stale_model_event_drop(event_type, "blocked_until_user_turn")
+            if self._maybe_unblock_after_interrupted_turn_drained():
+                self.logger.bind(tag="GoogleLive").info(
+                    "model_output_unblock_trigger source=turn_drained"
+                )
+                await self._notify_model_output_unblocked()
+            return True
+        if self._is_stale_response_event():
+            self._reset_output_encoder()
+            self._active_response_id = None
+            self._clear_lesson_prompt_output_gate()
+            return True
+        flushed_packets = await self._flush_output_audio()
+        chunks = self._output_chunk_count
+        byte_count = self._output_byte_count
+        self.logger.bind(tag="GoogleLive").info(
+            "Google Live audio_end chunks={} bytes={} flushed_packets={}",
+            chunks,
+            byte_count,
+            flushed_packets,
+        )
+        self._output_chunk_count = 0
+        self._output_byte_count = 0
+        self.conn.google_live_audio_out_started_at = None
+        self._active_response_id = None
+        await self._send_tts_message("stop")
+        if self._is_lesson_prompt_output_allowed():
+            self.logger.bind(tag="GoogleLive").info(
+                with_lesson_log_context(
+                    "Google Live lesson_prompt_audio_end_keep_gate chunks={} bytes={}",
+                    self.conn,
+                ),
+                chunks,
+                byte_count,
+            )
+        else:
+            self._clear_lesson_prompt_output_gate()
+        return True
+
+    async def _handle_tool_call_event(self, event):
+        if self._should_drop_lesson_model_output("tool_call", event):
+            return True
+        if self._should_drop_blocked_model_event("tool_call"):
+            return True
+        if self._tool_call_handler is not None:
+            try:
+                if isinstance(event, dict):
+                    generation = event.get("response_generation")
+                    if not isinstance(generation, int):
+                        generation = self._model_response_generation
+                    if not isinstance(generation, int):
+                        calls = event.get("calls") or []
+                        if any(
+                            isinstance(call, Mapping) and call.get("name") in LESSON_CONVERSATION_TOOLS
+                            for call in calls
+                        ):
+                            self.logger.bind(tag="GoogleLive").warning(
+                                with_lesson_log_context(
+                                    "Google Live lesson_tool_call_dropped reason=missing_origin_generation",
+                                    self.conn,
+                                )
+                            )
+                            return True
+                    else:
+                        event["response_generation"] = generation
+                        self._model_response_generation = generation
+                await self._tool_call_handler(event)
+            except Exception as exc:
+                self.logger.bind(tag="GoogleLive").warning(
+                    "Google Live tool_call handler failed: {}", exc
+                )
+        else:
+            self.logger.bind(tag="GoogleLive").warning(
+                "Google Live tool_call dropped (no handler)"
+            )
+        return True
+
+    async def _handle_tool_cancellation_event(self, event):
+        if self._should_drop_lesson_model_output("tool_call_cancellation"):
+            return True
+        if self._should_drop_blocked_model_event("tool_call_cancellation"):
+            return True
+        if self._tool_call_cancellation_handler is not None:
+            try:
+                if isinstance(event, dict):
+                    generation = event.get("response_generation")
+                    if not isinstance(generation, int):
+                        generation = self._model_response_generation
+                    if isinstance(generation, int):
+                        event["response_generation"] = generation
+                await self._tool_call_cancellation_handler(event)
+            except Exception as exc:
+                self.logger.bind(tag="GoogleLive").warning(
+                    "Google Live tool_call_cancellation handler failed: {}", exc
+                )
+        return True
+
+    async def _handle_interruption_event(self):
+        if getattr(self.conn, "google_live_lesson_prompt_output_allowed", False):
+            had_audio = (
+                getattr(self.conn, "google_live_audio_out_started_at", None) is not None
+                or self._output_chunk_count > 0
+                or self._output_byte_count > 0
+            )
+            self.conn.google_live_lesson_prompt_needs_resend = True
+            self.logger.bind(tag="GoogleLive").info(
+                with_lesson_log_context(
+                    "Google Live lesson_prompt_interruption_ignored had_audio={} resend=1",
+                    self.conn,
+                ),
+                int(bool(had_audio)),
+            )
+            return True
+        if self._server_side_interruptions_disabled():
+            self.logger.bind(tag="GoogleLive").info(
+                "Google Live server interruption ignored by config"
+            )
+            return True
+        output_age = self._current_output_age_sec()
+        min_age = self._get_interruption_min_output_age_sec()
+        if output_age is not None and output_age < min_age:
+            self.logger.bind(tag="GoogleLive").info(
+                "Google Live interruption suppressed_for_age output_age_ms={:.0f} threshold_ms={:.0f}",
+                output_age * 1000,
+                min_age * 1000,
+            )
+            return True
+        interruption_started_at = time.monotonic()
+        self.conn.client_abort = True
+        self.conn.google_live_audio_out_started_at = None
+        self._mark_active_response_cancelled()
+        self._reset_output_encoder()
+        self._clear_conn_queues()
+        self.logger.bind(tag="GoogleLive").info(
+            "Google Live interruption output_age_ms={}",
+            round(output_age * 1000, 1) if output_age is not None else "n/a",
+        )
+        await self._send_tts_stop_now()
+        self.logger.bind(tag="GoogleLive").info(
+            "Google Live interruption_stop_latency_ms={:.1f}",
+            max(0.0, (time.monotonic() - interruption_started_at) * 1000),
+        )
+        return True
+
     async def handle_event(self, event):
         if not isinstance(event, Mapping):
             return False
 
         event_type = event.get("type")
         if event_type == "transcript":
-            transcript_text = event.get("text")
-            if transcript_text is None:
-                return False
-            self.logger.bind(tag="GoogleLive").info(
-                "Google Live transcript source={} chars={}",
-                event.get("source") or "unknown",
-                len(transcript_text),
-            )
-            if event.get("source") == "user":
-                if await self._maybe_handle_user_transcript_intent(transcript_text):
-                    return True
-                await self._maybe_trigger_transcript_barge_in(transcript_text)
-            if event.get("source") == "model":
-                if self._should_drop_lesson_model_output(event_type):
-                    return True
-                self._record_model_transcript(transcript_text)
-                if self._is_lesson_prompt_output_allowed():
-                    return True
-                if self._is_unsafe_model_output(transcript_text):
-                    await self._block_unsafe_model_output(transcript_text)
-                    return True
-                if await self._judge_flags_unsafe_output(transcript_text):
-                    await self._block_unsafe_model_output(transcript_text)
-                    return True
-                if (
-                    self._should_drop_blocked_model_event(event_type)
-                    or self._is_stale_response_event()
-                ):
-                    return True
-            if self._should_send_llm_state(event):
-                await self._send_llm_message(transcript_text)
-                return True
-            if event.get("source") == "model":
-                await self._send_emotion_message(transcript_text)
-            await self._send_display_message(transcript_text)
-            return True
-
+            return await self._handle_transcript_event(event)
         if event_type == "audio_start":
-            origin_generation = event.get("response_generation")
-            if not isinstance(origin_generation, int):
-                origin_generation = self._response_id_getter()
-            self._model_response_generation = origin_generation
-            if self._should_drop_lesson_model_output(event_type):
-                self._active_response_id = origin_generation
-                self._mark_active_response_cancelled()
-                return True
-            if self._moderation_block_active:
-                self._active_response_id = self._response_id_getter()
-                self._mark_active_response_cancelled()
-                return True
-            if self._should_drop_blocked_model_event(event_type):
-                return True
-            if self._block_model_output_until_user_ack:
-                self._active_response_id = self._response_id_getter()
-                self._mark_active_response_cancelled()
-                return True
-            if time.monotonic() < self._suppress_audio_until:
-                self._active_response_id = self._response_id_getter()
-                self._mark_active_response_cancelled()
-                return True
-            event_generation = event.get("response_generation")
-            self._active_response_id = event_generation if isinstance(event_generation, int) else origin_generation
-            self._model_response_generation = self._active_response_id
-            self._locally_cancelled_response_ids.discard(self._active_response_id)
-            if len(self._locally_cancelled_response_ids) > 20:
-                self._locally_cancelled_response_ids = set(
-                    sorted(self._locally_cancelled_response_ids)[-10:]
-                )
-            # Anti-mix gate: if music has ALREADY been streaming chunks
-            # (frame_index > 0), pause it before sending TTS so the device
-            # doesn't mix robot voice with music. The frame_index>0 check
-            # avoids breaking the initial "Đã phát nhạc" reply — at that
-            # moment the music_session exists but has not sent any frame yet.
-            session = getattr(self.conn, "_music_session", None)
-            if session is not None:
-                streaming_started = getattr(session, "frame_index", 0) > 0
-                already_paused = (
-                    hasattr(session, "is_paused") and session.is_paused()
-                )
-                if streaming_started and not already_paused:
-                    try:
-                        if hasattr(session, "pause"):
-                            session.pause()
-                            self.logger.bind(tag="GoogleLive").info(
-                                "music_auto_paused trigger=audio_start_overlap "
-                                "frame_index={}",
-                                session.frame_index,
-                            )
-                    except Exception as exc:
-                        self.logger.bind(tag="GoogleLive").warning(
-                            "music_auto_pause_at_audio_start failed: {}", exc
-                        )
-            self.conn.google_live_audio_out_started_at = time.monotonic()
-            self._output_preroll_sent = False
-            self._output_chunk_count = 0
-            self._output_byte_count = 0
-            self.logger.bind(tag="GoogleLive").info("Google Live audio_start")
-            await self._send_tts_message("start")
-            return True
-
+            return await self._handle_audio_start_event(event)
         if event_type in {"audio", "audio_chunk"}:
-            audio_bytes = event.get("audio")
-            if audio_bytes is None:
-                return False
-            if self._should_drop_lesson_model_output(event_type):
-                return True
-            if self._moderation_block_active:
-                return True
-            if self._should_drop_blocked_model_event(event_type):
-                return True
-            if self._is_stale_response_event():
-                self.logger.bind(tag="GoogleLive").info(
-                    "model_output_chunk_dropped reason=stale_response_id old={} current={}",
-                    self._active_response_id,
-                    self._response_id_getter(),
-                )
-                return True
-            self._output_chunk_count += 1
-            self._output_byte_count += len(audio_bytes)
-            self._log_first_audio_out_latency()
-            self._record_turn_first_audio_latency()
-            await self._send_binary_audio_message(
-                audio_bytes,
-                audio_format=event.get("audio_format"),
-                mime_type=event.get("mime_type"),
-            )
-            return True
-
+            return await self._handle_audio_chunk_event(event, event_type)
         if event_type == "audio_end":
-            if self._should_drop_lesson_model_output(event_type):
-                self._reset_output_encoder()
-                self._active_response_id = None
-                self.conn.google_live_audio_out_started_at = None
-                self._clear_lesson_prompt_output_gate()
-                return True
-            if self._moderation_block_active:
-                self._moderation_block_active = False
-                self._reset_output_encoder()
-                self._active_response_id = None
-                self._clear_lesson_prompt_output_gate()
-                return True
-            if self._block_model_output_until_user_ack:
-                self._reset_output_encoder()
-                self._active_response_id = None
-                self._waiting_for_interrupted_audio_end = False
-                self._clear_lesson_prompt_output_gate()
-                self._log_stale_model_event_drop(event_type, "blocked_until_user_turn")
-                if self._maybe_unblock_after_interrupted_turn_drained():
-                    self.logger.bind(tag="GoogleLive").info(
-                        "model_output_unblock_trigger source=turn_drained"
-                    )
-                    await self._notify_model_output_unblocked()
-                return True
-            if self._is_stale_response_event():
-                self._reset_output_encoder()
-                self._active_response_id = None
-                self._clear_lesson_prompt_output_gate()
-                return True
-            flushed_packets = await self._flush_output_audio()
-            chunks = self._output_chunk_count
-            byte_count = self._output_byte_count
-            self.logger.bind(tag="GoogleLive").info(
-                "Google Live audio_end chunks={} bytes={} flushed_packets={}",
-                chunks,
-                byte_count,
-                flushed_packets,
-            )
-            self._output_chunk_count = 0
-            self._output_byte_count = 0
-            self.conn.google_live_audio_out_started_at = None
-            self._active_response_id = None
-            await self._send_tts_message("stop")
-            # Lesson step prompts can span multiple Live turn segments (e.g. a
-            # short filler "Tuyệt vời!" then the real greeting). Clearing the
-            # gate on the first audio_end drops the introduction audio with
-            # reason=lesson_mode_model_output. Keep the gate open and let
-            # wait_lesson_step_prompt_idle close it via inferred idle / timeout.
-            if self._is_lesson_prompt_output_allowed():
-                self.logger.bind(tag="GoogleLive").info(
-                    with_lesson_log_context(
-                        "Google Live lesson_prompt_audio_end_keep_gate chunks={} bytes={}",
-                        self.conn,
-                    ),
-                    chunks,
-                    byte_count,
-                )
-            else:
-                self._clear_lesson_prompt_output_gate()
-            return True
-
+            return await self._handle_audio_end_event(event_type)
         if event_type == "tool_call":
-            if self._should_drop_lesson_model_output(event_type, event):
-                return True
-            if self._should_drop_blocked_model_event(event_type):
-                return True
-            if self._tool_call_handler is not None:
-                try:
-                    if isinstance(event, dict):
-                        generation = event.get("response_generation")
-                        if not isinstance(generation, int):
-                            generation = self._model_response_generation
-                        if not isinstance(generation, int):
-                            calls = event.get("calls") or []
-                            if any(
-                                isinstance(call, Mapping) and call.get("name") in LESSON_CONVERSATION_TOOLS
-                                for call in calls
-                            ):
-                                self.logger.bind(tag="GoogleLive").warning(
-                                    with_lesson_log_context(
-                                        "Google Live lesson_tool_call_dropped reason=missing_origin_generation",
-                                        self.conn,
-                                    )
-                                )
-                                return True
-                        else:
-                            event["response_generation"] = generation
-                            self._model_response_generation = generation
-                    await self._tool_call_handler(event)
-                except Exception as exc:
-                    self.logger.bind(tag="GoogleLive").warning(
-                        "Google Live tool_call handler failed: {}", exc
-                    )
-            else:
-                self.logger.bind(tag="GoogleLive").warning(
-                    "Google Live tool_call dropped (no handler)"
-                )
-            return True
-
+            return await self._handle_tool_call_event(event)
         if event_type == "tool_call_cancellation":
-            if self._should_drop_lesson_model_output(event_type):
-                return True
-            if self._should_drop_blocked_model_event(event_type):
-                return True
-            if self._tool_call_cancellation_handler is not None:
-                try:
-                    if isinstance(event, dict):
-                        generation = event.get("response_generation")
-                        if not isinstance(generation, int):
-                            generation = self._model_response_generation
-                        if isinstance(generation, int):
-                            event["response_generation"] = generation
-                    await self._tool_call_cancellation_handler(event)
-                except Exception as exc:
-                    self.logger.bind(tag="GoogleLive").warning(
-                        "Google Live tool_call_cancellation handler failed: {}", exc
-                    )
-            return True
-
+            return await self._handle_tool_cancellation_event(event)
         if event_type == "interruption":
-            if getattr(self.conn, "google_live_lesson_prompt_output_allowed", False):
-                # Live already stopped generation. Do not tts:stop (keeps gate path),
-                # but request a prompt resend so introduction is not silently dropped.
-                had_audio = (
-                    getattr(self.conn, "google_live_audio_out_started_at", None) is not None
-                    or self._output_chunk_count > 0
-                    or self._output_byte_count > 0
-                )
-                self.conn.google_live_lesson_prompt_needs_resend = True
-                self.logger.bind(tag="GoogleLive").info(
-                    with_lesson_log_context(
-                        "Google Live lesson_prompt_interruption_ignored had_audio={} resend=1",
-                        self.conn,
-                    ),
-                    int(bool(had_audio)),
-                )
-                return True
-            if self._server_side_interruptions_disabled():
-                self.logger.bind(tag="GoogleLive").info(
-                    "Google Live server interruption ignored by config"
-                )
-                return True
-            output_age = self._current_output_age_sec()
-            min_age = self._get_interruption_min_output_age_sec()
-            if output_age is not None and output_age < min_age:
-                self.logger.bind(tag="GoogleLive").info(
-                    "Google Live interruption suppressed_for_age "
-                    "output_age_ms={:.0f} threshold_ms={:.0f}",
-                    output_age * 1000,
-                    min_age * 1000,
-                )
-                return True
-            interruption_started_at = time.monotonic()
-            self.conn.client_abort = True
-            self.conn.google_live_audio_out_started_at = None
-            self._mark_active_response_cancelled()
-            self._reset_output_encoder()
-            self._clear_conn_queues()
-            self.logger.bind(tag="GoogleLive").info(
-                "Google Live interruption output_age_ms={}",
-                round(output_age * 1000, 1) if output_age is not None else "n/a",
-            )
-            await self._send_tts_stop_now()
-            self.logger.bind(tag="GoogleLive").info(
-                "Google Live interruption_stop_latency_ms={:.1f}",
-                max(0.0, (time.monotonic() - interruption_started_at) * 1000),
-            )
-            return True
+            return await self._handle_interruption_event()
 
         return False
 

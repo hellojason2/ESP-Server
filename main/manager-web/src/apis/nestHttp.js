@@ -39,25 +39,35 @@ export function normalizeCourse(raw) {
   };
 }
 
+function _getProp(obj, keys, defaultValue = '') {
+  for (let i = 0; i < keys.length; i++) {
+    const val = obj[keys[i]];
+    if (val !== undefined && val !== null) {
+      return val;
+    }
+  }
+  return defaultValue;
+}
+
 export function normalizeLesson(raw) {
   const r = raw || {};
-  const topicTags = r.topic_tags ?? r.topicTags ?? [];
+  const topicTags = _getProp(r, ['topic_tags', 'topicTags'], []);
   return {
-    lessonId: r.id ?? r.lesson_id ?? r.lessonId ?? '',
-    lessonKey: r.lesson_key ?? r.lessonKey ?? '',
-    title: r.title ?? '',
-    status: r.status ?? 'draft',
-    lessonVersion: Number(r.lesson_version ?? r.lessonVersion ?? 0),
-    courseId: r.course_id ?? r.courseId ?? '',
-    locale: r.locale ?? '',
-    ageBand: r.age_band ?? r.ageBand ?? '',
-    manifestChecksum: r.manifest_checksum ?? r.manifestChecksum ?? '',
-    publishedAt: r.published_at ?? r.publishedAt ?? null,
-    lessonType: r.lesson_type ?? r.lessonType ?? 'lesson',
+    lessonId: _getProp(r, ['id', 'lesson_id', 'lessonId'], ''),
+    lessonKey: _getProp(r, ['lesson_key', 'lessonKey'], ''),
+    title: _getProp(r, ['title'], ''),
+    status: _getProp(r, ['status'], 'draft'),
+    lessonVersion: Number(_getProp(r, ['lesson_version', 'lessonVersion'], 0)),
+    courseId: _getProp(r, ['course_id', 'courseId'], ''),
+    locale: _getProp(r, ['locale'], ''),
+    ageBand: _getProp(r, ['age_band', 'ageBand'], ''),
+    manifestChecksum: _getProp(r, ['manifest_checksum', 'manifestChecksum'], ''),
+    publishedAt: _getProp(r, ['published_at', 'publishedAt'], null),
+    lessonType: _getProp(r, ['lesson_type', 'lessonType'], 'lesson'),
     topicTags: Array.isArray(topicTags) ? topicTags : [],
-    difficultyBand: r.difficulty_band ?? r.difficultyBand ?? '',
-    estimatedDurationSec: r.estimated_duration_sec ?? r.estimatedDurationSec ?? null,
-    monitorable: Boolean(r.monitorable ?? true),
+    difficultyBand: _getProp(r, ['difficulty_band', 'difficultyBand'], ''),
+    estimatedDurationSec: _getProp(r, ['estimated_duration_sec', 'estimatedDurationSec'], null),
+    monitorable: Boolean(_getProp(r, ['monitorable'], true)),
   };
 }
 

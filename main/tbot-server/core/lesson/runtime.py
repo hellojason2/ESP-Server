@@ -6274,25 +6274,7 @@ async def maybe_start_lesson_on_connect(conn: Any) -> Optional[LessonRuntime]:
         return await _maybe_start_lesson_on_connect_impl(conn)
 
 
-async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRuntime]:
-    """S6 pull-on-connect glue (authoritative hand-off, ADR 0013 §A/§B).
-
-    Gated by the dark-rollout flag. Fetches the device's current assignment + the
-    espTft manifest from ``server.api_url`` (the Nest backend), wires the runtime,
-    and sends ``lesson_prepare``. Any failure is swallowed (logged) — the lesson
-    layer must NEVER break the connection or the voice path.
-    """
-    config = getattr(conn, "config", {}) or {}
-    _set_lesson_start_status(conn, "CHECKING_ASSIGNMENT")
-    lesson_cfg = _lesson_config(config)
-    server_cfg = _server_config(config)
-    base_url = lesson_cfg.get("api_base") or server_cfg.get("api_url")
-    if isinstance(base_url, str):
-        base_url = base_url.rstrip("/")
-    device_id = getattr(conn, "device_id", None)
-    logger = getattr(conn, "logger", None)
-    _log_context: Dict[str, Any] = {}
-
+def _create_lesson_connect_logger(conn: Any, logger: Any, device_id: Any, _log_context: Dict[str, Any], TAG: str = "LESSON") -> Any:
     def _log(level: str, message: str) -> None:
         if logger is None:
             return
@@ -6311,311 +6293,272 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
             getattr(logger.bind(tag=TAG), level)(contextual_message)
         except Exception:
             pass
+    return _log
 
-    def _backend_unavailable(phase: str, exc: Exception) -> None:
+def _set_lesson_backend_unavailable(conn: Any, phase: str, exc: Exception, _log: Any) -> None:
+    _set_lesson_start_status(
+        conn,
+        "BACKEND_UNAVAILABLE",
+        "Robot chưa kết nối được máy chủ bài học. Con thử lại sau nhé.",
+    )
+    _log("warning", f"lesson backend {phase} unavailable: {type(exc).__name__}")
+
+async def _check_connect_capabilities(conn: Any, lesson_cfg: Dict[str, Any], server_cfg: Dict[str, Any], logger: Any) -> Optional[Dict[str, Any]]:
+    base_url = lesson_cfg.get("api_base") or server_cfg.get("api_url")
+    if isinstance(base_url, str):
+        base_url = base_url.rstrip("/")
+    device_id = getattr(conn, "device_id", None)
+    if not base_url or not device_id:
+        _set_lesson_start_status(conn, "LESSON_CONFIG_MISSING", "Robot chưa kết nối được máy chủ bài học.")
+        if logger is not None:
+            try:
+                logger.bind(tag="LESSON").info("lesson pull-on-connect skipped: no api_base or device_id")
+            except Exception:
+                pass
+        return None
+
+    for _ in range(50):
+        if getattr(conn, "features", None) is not None:
+            break
+        await asyncio.sleep(0.1)
+
+    renderer_caps = device_renderer_capabilities(getattr(conn, "features", None))
+    v2_enabled = _renderer_v2_request_enabled(conn, renderer_caps)
+    v3_enabled = _renderer_v3_request_enabled(conn, renderer_caps)
+    v4_enabled = _renderer_v4_request_enabled(conn, renderer_caps)
+
+    if not v3_enabled and not v4_enabled and not lesson_capability_ok(
+        getattr(conn, "features", None), renderer_v2_enabled=v2_enabled
+    ):
+        _set_lesson_start_status(conn, "LESSON_CAPABILITY_MISSING", "Robot chưa sẵn sàng hiển thị bài học.")
+        if logger is not None:
+            try:
+                logger.bind(tag="LESSON").info("device lacks lesson capability; pull-on-connect no-op")
+            except Exception:
+                pass
+        return None
+
+    req_caps = _requested_renderer_capabilities(
+        renderer_caps,
+        renderer_v2_enabled=v2_enabled,
+        renderer_v3_enabled=v3_enabled,
+        renderer_v4_enabled=v4_enabled,
+    )
+    return {
+        "base_url": base_url,
+        "device_id": device_id,
+        "v2_enabled": v2_enabled,
+        "v3_enabled": v3_enabled,
+        "v4_enabled": v4_enabled,
+        "requested_renderer_capabilities": req_caps,
+    }
+
+async def _resolve_connect_identity_and_child_name(client: Any, conn: Any, config: Dict[str, Any], cap_info: Dict[str, Any], logger: Any, _log: Any) -> Tuple[Optional[str], Optional[str]]:
+    base_url = cap_info["base_url"]
+    device_id = cap_info["device_id"]
+    try:
+        from config.device_token_client import resolve_device_identity
+
+        backend_device_id, minted_token = await resolve_device_identity(
+            client, base_url, device_id, logger=logger
+        )
+    except Exception as exc:
+        _set_lesson_backend_unavailable(conn, "identity", exc, _log)
+        return None, None
+    if not backend_device_id or not minted_token:
         _set_lesson_start_status(
             conn,
             "BACKEND_UNAVAILABLE",
             "Robot chưa kết nối được máy chủ bài học. Con thử lại sau nhé.",
         )
-        _log("warning", f"lesson backend {phase} unavailable: {type(exc).__name__}")
+        _log("warning", "lesson backend identity unavailable")
+        return None, None
 
-    if not base_url or not device_id:
-        _set_lesson_start_status(conn, "LESSON_CONFIG_MISSING", "Robot chưa kết nối được máy chủ bài học.")
-        _log("info", "lesson pull-on-connect skipped: no api_base or device_id")
+    token = minted_token
+    _log(
+        "info",
+        "lesson backend identity resolved "
+        f"apiBase={base_url} "
+        f"deviceMac={device_id} "
+        f"backendDeviceId={backend_device_id}",
+    )
+    try:
+        from config import manage_api_client as backend_api
+        child_profile = config.get("child_profile")
+        existing_name = ""
+        if isinstance(child_profile, dict):
+            raw_existing = child_profile.get("child_name")
+            existing_name = raw_existing.strip() if isinstance(raw_existing, str) else ""
+        if not existing_name:
+            backend_child_name = await backend_api.get_device_child_name(
+                client, base_url, backend_device_id, token=token
+            )
+            if backend_child_name:
+                if not isinstance(child_profile, dict):
+                    child_profile = {}
+                    config["child_profile"] = child_profile
+                child_profile["child_name"] = backend_child_name
+                _log("info", "conversation child name enriched from backend child profile")
+    except Exception as exc:
+        _log("warning", f"child-name enrichment skipped: {type(exc).__name__}: {exc}")
+
+    return backend_device_id, token
+
+async def _fetch_and_validate_connect_assignment(client: Any, conn: Any, cap_info: Dict[str, Any], backend_device_id: str, token: str, _log_context: Dict[str, Any], _log: Any) -> Optional[Dict[str, Any]]:
+    base_url = cap_info["base_url"]
+    device_id = cap_info["device_id"]
+    try:
+        from config import manage_api_client as backend_api
+        assignment = await backend_api.get_current_assignment(client, base_url, backend_device_id, token=token)
+    except Exception as exc:
+        _set_lesson_backend_unavailable(conn, "assignment", exc, _log)
         return None
+    if assignment:
+        _log_context["assignment"] = assignment
+    if not assignment:
+        _set_lesson_start_status(conn, "NO_CURRENT_ASSIGNMENT", NO_CURRENT_ASSIGNMENT_MESSAGE)
+        _log("info", "no current assignment for device; nothing to preload")
+        return None
+    if assignment.get("state") in ("COMPLETED", "CANCELLED", "FAILED"):
+        _set_lesson_start_status(conn, "ASSIGNMENT_TERMINAL", "Bài học này đã kết thúc.")
+        _log("info", f"assignment in terminal state {assignment.get('state')}; skipping")
+        return None
+    metadata_errors = _assignment_metadata_errors(assignment)
+    if metadata_errors:
+        _set_lesson_start_status(conn, "ASSIGNMENT_INVALID", "Máy chủ gửi bài học thiếu thông tin phiên bản.")
+        _log("warning", f"assignment missing required metadata: {','.join(metadata_errors)}")
+        return None
+    _log(
+        "info",
+        "assignment/current active "
+        f"assignmentId={assignment.get('assignmentId')} "
+        f"state={assignment.get('state')} "
+        f"lessonId={assignment.get('lessonId')} "
+        f"lessonVersion={assignment.get('lessonVersion')} "
+        f"assignmentVersion={assignment.get('assignmentVersion')} "
+        f"manifestChecksum={assignment.get('manifestChecksum')} "
+        f"profile={assignment.get('profile', 'espTft')} "
+        f"deviceId={device_id} "
+        f"backendDeviceId={backend_device_id} "
+        f"childId={assignment.get('childId', '')}",
+    )
+    return assignment
 
-    token = lesson_cfg.get("device_token")
+async def _check_local_and_durable_terminal_replay(conn: Any, client: Any, cap_info: Dict[str, Any], backend_device_id: str, token: str, assignment: Dict[str, Any], logger: Any, _log: Any) -> Tuple[str, Optional[Any]]:
+    assignment_id = assignment.get("assignmentId")
+    if not (isinstance(assignment_id, str) and assignment_id):
+        return "none", None
+
+    existing_runtime = getattr(conn, "lesson_runtime", None)
+    existing_forwarder = getattr(existing_runtime, "forwarder", None)
+    local_terminal_pending = getattr(existing_forwarder, "pending_terminal_batch", None)
+    if getattr(existing_runtime, "assignment_id", None) == assignment_id and local_terminal_pending is not None:
+        replay_local = getattr(existing_runtime, "replay_pending_terminal_event", None)
+        replayed_local = False
+        if callable(replay_local):
+            try:
+                replayed_local = bool(await replay_local())
+            except Exception as exc:
+                _log("warning", f"local terminal lesson event replay failed: {type(exc).__name__}")
+        if replayed_local:
+            _set_lesson_start_status(conn, "TERMINAL_REPLAYED", "Robot đã đồng bộ kết quả bài học trước đó.")
+            _log("info", "replayed local pending terminal lesson event; skipping lesson restart")
+        else:
+            _set_lesson_start_status(conn, "TERMINAL_REPLAY_PENDING", "Robot đang chờ đồng bộ kết quả bài học trước đó.")
+            _log("warning", "local pending terminal lesson event blocks lesson restart")
+        return "local", existing_runtime
 
     try:
-        import httpx
+        from core.lesson.forwarder import get_terminal_replay_store, replay_stored_terminal_event
+
+        terminal_store = get_terminal_replay_store()
+        pending_terminal = await terminal_store.load(backend_device_id, assignment_id)
+        if pending_terminal is None:
+            terminal_replay_state = "none"
+        else:
+            replayed_terminal = await replay_stored_terminal_event(
+                device_id=backend_device_id,
+                assignment_id=assignment_id,
+                base_url=cap_info["base_url"],
+                token=token,
+                client=client,
+                logger=logger,
+                terminal_store=terminal_store,
+            )
+            terminal_replay_state = "replayed" if replayed_terminal else "blocked"
+    except Exception as exc:
+        _log("warning", f"stored terminal lesson event replay failed: {type(exc).__name__}")
+        terminal_replay_state = "blocked"
+
+    if terminal_replay_state != "none":
+        if terminal_replay_state == "replayed":
+            _set_lesson_start_status(conn, "TERMINAL_REPLAYED", "Robot đã đồng bộ kết quả bài học trước đó.")
+            _log("info", "replayed pending terminal lesson event; skipping lesson restart")
+        else:
+            _set_lesson_start_status(conn, "TERMINAL_REPLAY_PENDING", "Robot đang chờ đồng bộ kết quả bài học trước đó.")
+            _log("warning", "pending terminal lesson event blocks lesson restart")
+        return "durable", None
+
+    return "none", None
+
+async def _fetch_and_verify_connect_manifest(client: Any, cap_info: Dict[str, Any], assignment: Dict[str, Any], token: str, conn: Any, _log: Any) -> Tuple[Optional[Tuple[Dict[str, Any], str]], Optional[Any]]:
+    profile = assignment.get("profile", "espTft")
+    try:
         from config import manage_api_client as backend_api
-    except Exception as exc:  # pragma: no cover
-        _log("warning", f"lesson pull-on-connect unavailable: {exc}")
-        return None
-
-    from core.lesson.errors import lesson_capability_ok as _cap_ok
-    from core.lesson.errors import device_renderer_capabilities as _device_caps
-    from core.lesson.asset_cache import AssetCache
-    from core.lesson.forwarder import LessonEventForwarder
-
-    # Wait briefly for hello/features so the capability gate is meaningful.
-    for _ in range(50):
-        if getattr(conn, "features", None) is not None:
-            break
-        await asyncio.sleep(0.1)
-    renderer_capabilities = _device_caps(getattr(conn, "features", None))
-    renderer_v2_enabled = _renderer_v2_request_enabled(conn, renderer_capabilities)
-    renderer_v3_enabled = _renderer_v3_request_enabled(conn, renderer_capabilities)
-    renderer_v4_enabled = _renderer_v4_request_enabled(conn, renderer_capabilities)
-    if not renderer_v3_enabled and not renderer_v4_enabled and not _cap_ok(
-        getattr(conn, "features", None), renderer_v2_enabled=renderer_v2_enabled
-    ):
-        _set_lesson_start_status(conn, "LESSON_CAPABILITY_MISSING", "Robot chưa sẵn sàng hiển thị bài học.")
-        _log("info", "device lacks lesson capability; pull-on-connect no-op")
-        return None
-
-    # L3 P3 — the device's advertised renderer-capability set (v1-only for every
-    # current firmware). Forwarded to the manifest fetch so the backend serves a
-    # manifest this device can render. The runtime re-derives the same set from
-    # conn.features for its start() gate; computing it here keeps the fetch honest.
-    requested_renderer_capabilities = _requested_renderer_capabilities(
-        renderer_capabilities,
-        renderer_v2_enabled=renderer_v2_enabled,
-        renderer_v3_enabled=renderer_v3_enabled,
-        renderer_v4_enabled=renderer_v4_enabled,
-    )
-
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(15.0),
-        limits=httpx.Limits(max_keepalive_connections=0),
-        follow_redirects=True,
-    ) as client:
-        try:
-            from config.device_token_client import resolve_device_identity
-
-            backend_device_id, minted_token = await resolve_device_identity(
-                client, base_url, device_id, logger=logger
-            )
-        except Exception as exc:  # pragma: no cover - client is fail-soft by contract
-            _backend_unavailable("identity", exc)
-            return None
-        if not backend_device_id or not minted_token:
-            _set_lesson_start_status(
-                conn,
-                "BACKEND_UNAVAILABLE",
-                "Robot chưa kết nối được máy chủ bài học. Con thử lại sau nhé.",
-            )
-            _log("warning", "lesson backend identity unavailable")
-            return None
-        token = minted_token
-        _log(
-            "info",
-            "lesson backend identity resolved "
-            f"apiBase={base_url} "
-            f"deviceMac={device_id} "
-            f"backendDeviceId={backend_device_id}",
+        manifest_kwargs = {
+            "token": token,
+            "renderer_capabilities": cap_info["requested_renderer_capabilities"],
+            "lesson_version": assignment.get("lessonVersion"),
+        }
+        manifest, etag = await backend_api.get_lesson_manifest(
+            client,
+            cap_info["base_url"],
+            assignment.get("lessonId"),
+            profile,
+            renderer_v2_enabled=cap_info["v2_enabled"],
+            **manifest_kwargs,
         )
-        # Best-effort: address the child by name in plain CONVERSATION. The name
-        # the parent sets in the mobile app lives in the backend child profile, NOT
-        # the esp manager-api ``ai_device.child_name`` the agent-models config
-        # carries (separate keyspace, migration 086). Overlay it onto conn.config so
-        # google_live._augment_prompt_with_child_name picks it up — but only when the
-        # esp config left the name blank, so an explicit manager-side name still
-        # wins. Runs here (not gated on an assignment) because conversation is the
-        # primary use; failures are swallowed — this must never break the voice path.
-        try:
-            child_profile = config.get("child_profile")
-            existing_name = ""
-            if isinstance(child_profile, dict):
-                raw_existing = child_profile.get("child_name")
-                existing_name = raw_existing.strip() if isinstance(raw_existing, str) else ""
-            if not existing_name:
-                backend_child_name = await backend_api.get_device_child_name(
-                    client, base_url, backend_device_id, token=token
-                )
-                if backend_child_name:
-                    if not isinstance(child_profile, dict):
-                        child_profile = {}
-                        config["child_profile"] = child_profile
-                    child_profile["child_name"] = backend_child_name
-                    _log("info", "conversation child name enriched from backend child profile")
-        except Exception as exc:  # pragma: no cover - best-effort enrichment
-            _log("warning", f"child-name enrichment skipped: {type(exc).__name__}: {exc}")
-
-        try:
-            assignment = await backend_api.get_current_assignment(client, base_url, backend_device_id, token=token)
-        except Exception as exc:
-            _backend_unavailable("assignment", exc)
-            return None
-        if assignment:
-            _log_context["assignment"] = assignment
-        if not assignment:
-            _set_lesson_start_status(conn, "NO_CURRENT_ASSIGNMENT", NO_CURRENT_ASSIGNMENT_MESSAGE)
-            _log("info", "no current assignment for device; nothing to preload")
-            return None
-        if assignment.get("state") in ("COMPLETED", "CANCELLED", "FAILED"):
-            _set_lesson_start_status(conn, "ASSIGNMENT_TERMINAL", "Bài học này đã kết thúc.")
-            _log("info", f"assignment in terminal state {assignment.get('state')}; skipping")
-            return None
-        metadata_errors = _assignment_metadata_errors(assignment)
-        if metadata_errors:
-            _set_lesson_start_status(conn, "ASSIGNMENT_INVALID", "Máy chủ gửi bài học thiếu thông tin phiên bản.")
-            _log("warning", f"assignment missing required metadata: {','.join(metadata_errors)}")
-            return None
-        _log(
-            "info",
-            "assignment/current active "
-            f"assignmentId={assignment.get('assignmentId')} "
-            f"state={assignment.get('state')} "
-            f"lessonId={assignment.get('lessonId')} "
-            f"lessonVersion={assignment.get('lessonVersion')} "
-            f"assignmentVersion={assignment.get('assignmentVersion')} "
-            f"manifestChecksum={assignment.get('manifestChecksum')} "
-            f"profile={assignment.get('profile', 'espTft')} "
-            f"deviceId={device_id} "
-            f"backendDeviceId={backend_device_id} "
-            f"childId={assignment.get('childId', '')}",
-        )
-        assignment_id = assignment.get("assignmentId")
-        # _assignment_metadata_errors above already guaranteed assignmentId is a
-        # non-empty str (else we returned at metadata_errors); the false edge of this
-        # defensive guard is unreachable on this path.
-        if isinstance(assignment_id, str) and assignment_id:  # pragma: no cover - assignmentId non-empty str enforced upstream
-            existing_runtime = getattr(conn, "lesson_runtime", None)
-            existing_forwarder = getattr(existing_runtime, "forwarder", None)
-            local_terminal_pending = getattr(
-                existing_forwarder, "pending_terminal_batch", None
-            )
-            if (
-                getattr(existing_runtime, "assignment_id", None) == assignment_id
-                and local_terminal_pending is not None
-            ):
-                replay_local = getattr(existing_runtime, "replay_pending_terminal_event", None)
-                replayed_local = False
-                if callable(replay_local):
-                    try:
-                        replayed_local = bool(await replay_local())
-                    except Exception as exc:
-                        _log(
-                            "warning",
-                            f"local terminal lesson event replay failed: {type(exc).__name__}",
-                        )
-                if replayed_local:
-                    _set_lesson_start_status(
-                        conn,
-                        "TERMINAL_REPLAYED",
-                        "Robot đã đồng bộ kết quả bài học trước đó.",
-                    )
-                    _log("info", "replayed local pending terminal lesson event; skipping lesson restart")
-                else:
-                    _set_lesson_start_status(
-                        conn,
-                        "TERMINAL_REPLAY_PENDING",
-                        "Robot đang chờ đồng bộ kết quả bài học trước đó.",
-                    )
-                    _log("warning", "local pending terminal lesson event blocks lesson restart")
-                return existing_runtime
-            try:
-                from core.lesson.forwarder import (
-                    get_terminal_replay_store,
-                    replay_stored_terminal_event,
-                )
-
-                terminal_store = get_terminal_replay_store()
-                pending_terminal = await terminal_store.load(backend_device_id, assignment_id)
-                if pending_terminal is None:
-                    terminal_replay_state = "none"
-                else:
-                    replayed_terminal = await replay_stored_terminal_event(
-                        device_id=backend_device_id,
-                        assignment_id=assignment_id,
-                        base_url=base_url,
-                        token=token,
-                        client=client,
-                        logger=logger,
-                        terminal_store=terminal_store,
-                    )
-                    terminal_replay_state = "replayed" if replayed_terminal else "blocked"
-            except Exception as exc:
-                _log("warning", f"stored terminal lesson event replay failed: {type(exc).__name__}")
-                terminal_replay_state = "blocked"
-            if terminal_replay_state != "none":
-                if terminal_replay_state == "replayed":
-                    _set_lesson_start_status(
-                        conn,
-                        "TERMINAL_REPLAYED",
-                        "Robot đã đồng bộ kết quả bài học trước đó.",
-                    )
-                    _log("info", "replayed pending terminal lesson event; skipping lesson restart")
-                else:
-                    _set_lesson_start_status(
-                        conn,
-                        "TERMINAL_REPLAY_PENDING",
-                        "Robot đang chờ đồng bộ kết quả bài học trước đó.",
-                    )
-                    _log("warning", "pending terminal lesson event blocks lesson restart")
-                return None
-        profile = assignment.get("profile", "espTft")
-        try:
-            manifest_kwargs = {
-                "token": token,
-                "renderer_capabilities": requested_renderer_capabilities,
-                "lesson_version": assignment.get("lessonVersion"),
-            }
-            manifest, etag = await backend_api.get_lesson_manifest(
-                client,
-                base_url,
-                assignment.get("lessonId"),
-                profile,
-                renderer_v2_enabled=renderer_v2_enabled,
-                **manifest_kwargs,
-            )
-        except Exception as exc:
-            _backend_unavailable("manifest", exc)
-            return None
+    except Exception as exc:
+        _set_lesson_backend_unavailable(conn, "manifest", exc, _log)
+        return None, None
 
     if not manifest:
         _set_lesson_start_status(conn, "MANIFEST_EMPTY", "Robot chưa tải được nội dung bài học.")
         _log("warning", "manifest fetch returned empty; aborting lesson start")
-        return None
+        return None, None
 
     manifest_identity_errors = _manifest_identity_errors(assignment, manifest)
     existing = getattr(conn, "lesson_runtime", None)
     if manifest_identity_errors:
-        _set_lesson_start_status(
-            conn,
-            "MANIFEST_IDENTITY_MISMATCH",
-            "Robot nhận được nội dung bài học không khớp phiên bản được giao.",
-        )
-        _log(
-            "warning",
-            "manifest identity mismatch; aborting lesson start: " + ",".join(manifest_identity_errors),
-        )
+        _set_lesson_start_status(conn, "MANIFEST_IDENTITY_MISMATCH", "Robot nhận được nội dung bài học không khớp phiên bản được giao.")
+        _log("warning", "manifest identity mismatch; aborting lesson start: " + ",".join(manifest_identity_errors))
         if existing is not None and getattr(existing, "assignment_id", None) == assignment.get("assignmentId"):
-            return existing
-        return None
+            return None, existing
+        return None, None
 
-    # ── P5 republish-on-connect (no reconnect required) ─────────────────────────
-    # If a runtime is already pinned for THIS device, compare the freshly-pulled
-    # assignment's (lessonVersion, assignmentVersion, manifestChecksum) to the live
-    # runtime. Unchanged -> keep the existing session (idempotent no-op). Changed ->
-    # the author republished; tear down the stale version's cache + runtime and
-    # re-pull the new manifest in place. The whole re-pull is GUARDED on
-    # is_realtime_busy so it never interrupts an active voice turn — we simply defer
-    # until the next connect/poll.
-    new_lesson_version = int(assignment.get("lessonVersion", 1))
-    new_assignment_version = int(assignment.get("assignmentVersion", 1))
     new_manifest_checksum = parse_manifest_checksum(etag)
     if not new_manifest_checksum:
-        _set_lesson_start_status(
-            conn,
-            "MANIFEST_CHECKSUM_MISSING",
-            "Robot chưa xác minh được phiên bản nội dung bài học.",
-        )
+        _set_lesson_start_status(conn, "MANIFEST_CHECKSUM_MISSING", "Robot chưa xác minh được phiên bản nội dung bài học.")
         _log("warning", "manifest fetch returned missing or malformed checksum; aborting lesson start")
         if existing is not None and getattr(existing, "assignment_id", None) == assignment.get("assignmentId"):
-            return existing
-        return None
+            return None, existing
+        return None, None
+
     expected_manifest_checksum = assignment.get("manifestChecksum")
-    # _assignment_metadata_errors above already guaranteed manifestChecksum is a
-    # non-empty str; the false edge of this defensive guard is unreachable here.
-    if isinstance(expected_manifest_checksum, str) and expected_manifest_checksum.strip():  # pragma: no cover - manifestChecksum non-empty str enforced upstream
+    if isinstance(expected_manifest_checksum, str) and expected_manifest_checksum.strip():
         expected_manifest_checksum = expected_manifest_checksum.strip()
         if expected_manifest_checksum != new_manifest_checksum:
-            _set_lesson_start_status(
-                conn,
-                "MANIFEST_CHECKSUM_MISMATCH",
-                "Robot nhận được nội dung bài học không khớp bản đang được giao.",
-            )
+            _set_lesson_start_status(conn, "MANIFEST_CHECKSUM_MISMATCH", "Robot nhận được nội dung bài học không khớp bản đang được giao.")
             _log(
                 "warning",
                 "manifest checksum mismatch; aborting lesson start: "
                 f"assignment={expected_manifest_checksum[:12]} fetched={new_manifest_checksum[:12]}",
             )
             if existing is not None and getattr(existing, "assignment_id", None) == assignment.get("assignmentId"):
-                return existing
-            return None
+                return None, existing
+            return None, None
+
+    device_id = cap_info["device_id"]
     _log(
         "info",
         "lesson manifest fetched "
@@ -6627,31 +6570,19 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
         f"profile={manifest.get('profile') or profile} "
         f"courseId={manifest.get('courseId', '')} "
         f"deviceId={device_id} "
-        f"backendDeviceId={backend_device_id} "
         f"childId={assignment.get('childId', '')} "
         f"stepCount={len(manifest.get('steps', []) or [])} "
         f"assetCount={len(manifest.get('assets', []) or [])} "
-        # The step ROSTER, as a `{"steps":[...]}` object. `stepCount` alone says how
-        # many steps were served but not which, in what order, or which of them the
-        # child has to answer — so nothing downstream can tell "the robot completed
-        # every step" from "the robot completed nine of something". The shared
-        # checkpoint contract reads exactly this shape (steps[].id +
-        # steps[].completionClass), which is also what makes a truncated or reordered
-        # manifest detectable rather than merely undercounted.
         f"manifestSteps={_compact_json(_manifest_steps_log_summary(manifest))} "
         f"storyBeat={_compact_json(_manifest_story_log_summary(manifest))}",
     )
+    return (manifest, new_manifest_checksum), None
+
+async def _check_republish_unchanged_or_busy(conn: Any, existing: Any, assignment: Dict[str, Any], new_lesson_version: int, new_assignment_version: int, new_manifest_checksum: str, _log: Any) -> Tuple[bool, Optional[Any], Optional[Any]]:
     republish_previous = None
     if existing is not None and getattr(existing, "assignment_id", None) == assignment.get("assignmentId"):
-        # Re-check after the awaited store/manifest calls above. A terminal
-        # forwarder can acquire a local pending batch during that window even
-        # when the earlier durable/local checks observed none. This barrier must
-        # run before the unchanged/republish split so neither path can replace the
-        # runtime while its terminal event still needs durable acknowledgement.
         existing_forwarder = getattr(existing, "forwarder", None)
-        local_terminal_pending = getattr(
-            existing_forwarder, "pending_terminal_batch", None
-        )
+        local_terminal_pending = getattr(existing_forwarder, "pending_terminal_batch", None)
         if local_terminal_pending is not None:
             replay = getattr(existing, "replay_pending_terminal_event", None)
             replayed_terminal = False
@@ -6659,25 +6590,15 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
                 try:
                     replayed_terminal = bool(await replay())
                 except Exception as exc:
-                    _log(
-                        "warning",
-                        f"terminal lesson event replay failed: {type(exc).__name__}",
-                    )
+                    _log("warning", f"terminal lesson event replay failed: {type(exc).__name__}")
             if replayed_terminal:
-                _set_lesson_start_status(
-                    conn,
-                    "TERMINAL_REPLAYED",
-                    "Robot đã đồng bộ kết quả bài học trước đó.",
-                )
+                _set_lesson_start_status(conn, "TERMINAL_REPLAYED", "Robot đã đồng bộ kết quả bài học trước đó.")
                 _log("info", "replayed terminal lesson event after manifest fetch")
             else:
-                _set_lesson_start_status(
-                    conn,
-                    "TERMINAL_REPLAY_PENDING",
-                    "Robot đang chờ đồng bộ kết quả bài học trước đó.",
-                )
+                _set_lesson_start_status(conn, "TERMINAL_REPLAY_PENDING", "Robot đang chờ đồng bộ kết quả bài học trước đó.")
                 _log("warning", "pending terminal lesson event blocks runtime replacement")
-            return existing
+            return True, existing, None
+
         unchanged = (
             existing.lesson_version == new_lesson_version
             and existing.assignment_version == new_assignment_version
@@ -6685,29 +6606,23 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
         )
         if unchanged:
             if getattr(existing, "state", None) in (S_PAUSED, S_FAILED):
-                _log(
-                    "info",
-                    (
-                        "lesson restart requested from "
-                        f"{getattr(existing, 'state', None)} state; rebuilding runtime"
-                    ),
-                )
+                _log("info", f"lesson restart requested from {getattr(existing, 'state', None)} state; rebuilding runtime")
                 try:
                     await existing.close()
-                except Exception as exc:  # pragma: no cover - teardown is best-effort
+                except Exception as exc:
                     _log("warning", f"terminal lesson runtime teardown failed: {type(exc).__name__}")
                 conn.lesson_runtime = None
             else:
                 _log("info", "lesson republish-on-connect: version unchanged; keeping session")
-                return existing
+                return True, existing, None
         else:
             busy_check = getattr(conn, "is_realtime_busy", None)
             if callable(busy_check):
                 try:
                     if busy_check():
                         _log("info", "lesson republish deferred: realtime voice busy")
-                        return existing
-                except Exception:  # pragma: no cover - busy_check is best-effort
+                        return True, existing, None
+                except Exception:
                     pass
             _log(
                 "info",
@@ -6715,28 +6630,22 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
                 f"v{existing.lesson_version}/a{existing.assignment_version}/m{getattr(existing, 'manifest_checksum', '')[:8]} -> "
                 f"v{new_lesson_version}/a{new_assignment_version}/m{new_manifest_checksum[:8]}; preparing candidate",
             )
-            # Keep the exact old version/checksum alive until the candidate has
-            # completed preload and READY attestation. GC protects this runtime's
-            # cache key as previous-known-good after candidate activation.
             republish_previous = existing
 
-    # A different assignment is also a candidate transition: the currently
-    # running lesson remains usable until the new assignment reaches READY.
     if republish_previous is None and getattr(conn, "lesson_runtime", None) is existing:
         republish_previous = existing
 
+    return False, None, republish_previous
+
+def _run_connect_sd_gc_and_candidate(conn: Any, lesson_cfg: Dict[str, Any], assignment: Dict[str, Any], new_lesson_version: int, new_manifest_checksum: str, republish_previous: Any, _log: Any) -> Tuple[bool, Optional[Any], Optional[Any], Optional[Any]]:
     gc = _sd_pack_gc_for_connection(conn, lesson_cfg)
     activation = None
     candidate_identity = None
     if gc is not None:
         if not gc.can_preload():
-            _set_lesson_start_status(
-                conn,
-                "SD_PRELOAD_SPACE_LOW",
-                "Thẻ nhớ còn dưới ngưỡng an toàn để tải bài học mới.",
-            )
+            _set_lesson_start_status(conn, "SD_PRELOAD_SPACE_LOW", "Thẻ nhớ còn dưới ngưỡng an toàn để tải bài học mới.")
             _log("warning", "lesson preload refused: SD free space below preload floor")
-            return republish_previous
+            return False, republish_previous, None, None
         candidate_cache_key = AssetCache._compose_cache_key(
             str(assignment.get("lessonId") or "lesson"),
             int(assignment.get("lessonVersion", 1)),
@@ -6756,9 +6665,7 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
                     {
                         "cacheKey": old_cache_key,
                         "lessonVersion": int(getattr(republish_previous, "lesson_version", 0)),
-                        "manifestChecksum": str(
-                            getattr(republish_previous, "manifest_checksum", "")
-                        ),
+                        "manifestChecksum": str(getattr(republish_previous, "manifest_checksum", "")),
                     }
                 )
             activation.begin_candidate(candidate_identity)
@@ -6782,85 +6689,9 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
         )
         if result.get("deleted"):
             _log("info", f"lesson SD GC deleted cacheKey={result['deleted']}")
+    return True, None, activation, candidate_identity
 
-    asset_cache = AssetCache(
-        assets=_manifest_asset_cache_inputs(manifest),
-        profile=profile,
-        asset_origin_base=lesson_cfg.get("asset_origin_base"),
-        public_base_url=lesson_asset_public_base_url(config),
-        asset_pack_local_root=lesson_cfg.get("asset_pack_local_root"),
-        asset_pack_mount_root=lesson_cfg.get("asset_pack_mount_root"),
-        lesson_key=str(assignment.get("lessonId") or "lesson"),
-        lesson_version=int(assignment.get("lessonVersion", 1)),
-        manifest_checksum=new_manifest_checksum,
-        preload_timeout_sec=_positive_float_or_default(lesson_cfg.get("preload_timeout_sec", 90), 90.0),
-        concurrency=_positive_int_or_default(lesson_cfg.get("preload_concurrency", 2), 2),
-        max_asset_bytes=_positive_int_or_default(lesson_cfg.get("max_asset_bytes", 8 * 1024 * 1024), 8 * 1024 * 1024),
-        max_total_asset_bytes=_positive_int_or_default(lesson_cfg.get("max_total_asset_bytes", 64 * 1024 * 1024), 64 * 1024 * 1024),
-        busy_check=getattr(conn, "is_realtime_busy", None),
-        logger=logger,
-    )
-    forwarder = LessonEventForwarder(
-        device_id=backend_device_id, base_url=base_url, token=token, logger=logger
-    )
-
-    async def _report_preload_status(report: Dict[str, Any]) -> None:
-        timeout_sec = _finite_float_or_default(lesson_cfg.get("preload_status_timeout_sec", 5.0), 5.0)
-        retry_delay = _finite_float_or_default(lesson_cfg.get("preload_status_retry_delay_sec", 1.0), 1.0)
-        max_retries = _int_or_default(lesson_cfg.get("preload_status_max_retries", 2), 2)
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_sec),
-            limits=httpx.Limits(max_keepalive_connections=0),
-            follow_redirects=True,
-        ) as report_client:
-            await backend_api.post_preload_status(
-                report_client,
-                base_url,
-                backend_device_id,
-                report,
-                token=token,
-                max_retries=max_retries,
-                retry_delay=retry_delay,
-            )
-
-    # S13 voice-latency-during-preload auto-disable alarm (plan §11.2 / CP-8). One
-    # alarm per connection, reused across runtimes so its sample window survives a
-    # re-pull. The disable callback flips the ESP LESSON_RUNTIME_ENABLED flag off.
-    alarm = getattr(conn, "lesson_voice_alarm", None)
-    if alarm is None:
-        try:
-            from core.lesson.preload_voice_alarm import PreloadVoiceLatencyAlarm
-
-            alarm = PreloadVoiceLatencyAlarm(
-                disable_callback=getattr(conn, "_disable_lesson_runtime", None),
-                threshold_ms=lesson_cfg.get("voice_rt_p95_disable_ms"),
-                logger=logger,
-            )
-            conn.lesson_voice_alarm = alarm
-        except Exception as exc:  # pragma: no cover - alarm is best-effort
-            _log("warning", f"voice-latency alarm unavailable: {type(exc).__name__}")
-            alarm = None
-    runtime = LessonRuntime(
-        conn,
-        assignment=assignment,
-        manifest=manifest,
-        asset_cache=asset_cache,
-        forwarder=forwarder,
-        manifest_checksum=new_manifest_checksum,
-        min_step_timeout_sec=lesson_cfg.get("step_timeout_floor_sec", 0),
-        alarm=alarm,
-        preload_status_reporter=_report_preload_status,
-    )
-    # Terminal same-assignment rebuilds may already have closed their runtime. Live
-    # current runtimes, including a different assignment, stay open as the fallback
-    # until the candidate passes READY attestation below.
-    prior = getattr(conn, "lesson_runtime", None)
-    if prior is not None and prior is not runtime and prior is not republish_previous:
-        try:
-            await prior.close()
-        except Exception as exc:  # pragma: no cover - teardown is best-effort
-            _log("warning", f"prior lesson runtime teardown failed: {type(exc).__name__}")
-    conn.lesson_runtime_candidate = runtime
+async def _execute_connect_candidate_activation(conn: Any, runtime: LessonRuntime, republish_previous: Any, activation: Any, candidate_identity: Optional[Dict[str, Any]], asset_cache: Any, _log: Any) -> LessonRuntime:
     mode_not_captured = object()
 
     async def _abort_candidate_for_fallback_terminal(
@@ -6880,10 +6711,7 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
             try:
                 replayed_previous = bool(await replay_previous())
             except Exception as exc:
-                _log(
-                    "warning",
-                    f"{phase} terminal lesson event replay failed: {type(exc).__name__}",
-                )
+                _log("warning", f"{phase} terminal lesson event replay failed: {type(exc).__name__}")
         if getattr(conn, "lesson_runtime_candidate", None) is runtime:
             conn.lesson_runtime_candidate = None
         if activation is not None:
@@ -6891,37 +6719,23 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
         try:
             await runtime.close()
         except Exception as exc:
-            _log(
-                "warning",
-                f"terminal-barrier candidate teardown failed: {type(exc).__name__}",
-            )
+            _log("warning", f"terminal-barrier candidate teardown failed: {type(exc).__name__}")
         if restore_mode is not mode_not_captured:
             set_session_mode = getattr(conn, "_set_session_mode", None)
             if callable(set_session_mode):
                 try:
                     set_session_mode(restore_mode, reason="lesson_candidate_aborted")
                 except Exception as exc:
-                    _log(
-                        "warning",
-                        f"lesson candidate mode rollback failed: {type(exc).__name__}",
-                    )
+                    _log("warning", f"lesson candidate mode rollback failed: {type(exc).__name__}")
             elif hasattr(conn, "session_mode"):
                 conn.session_mode = restore_mode
                 if hasattr(conn, "audio_channel_owner"):
                     conn.audio_channel_owner = restore_mode
         if replayed_previous:
-            _set_lesson_start_status(
-                conn,
-                "TERMINAL_REPLAYED",
-                "Robot đã đồng bộ kết quả bài học trước đó.",
-            )
+            _set_lesson_start_status(conn, "TERMINAL_REPLAYED", "Robot đã đồng bộ kết quả bài học trước đó.")
             _log("info", f"replayed fallback terminal lesson event phase={phase}")
         else:
-            _set_lesson_start_status(
-                conn,
-                "TERMINAL_REPLAY_PENDING",
-                "Robot đang chờ đồng bộ kết quả bài học trước đó.",
-            )
+            _set_lesson_start_status(conn, "TERMINAL_REPLAY_PENDING", "Robot đang chờ đồng bộ kết quả bài học trước đó.")
             _log("warning", f"fallback terminal lesson event blocks candidate phase={phase}")
         return True
 
@@ -6931,7 +6745,7 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
         split_start = callable(preload_only) and callable(start_protocol)
         if split_start:
             preloaded = await preload_only()
-        else:  # Compatibility for injected/legacy runtime implementations.
+        else:
             enter_lesson = getattr(conn, "enter_lesson_mode", None)
             if callable(enter_lesson):
                 await enter_lesson(reason="lesson_start")
@@ -6945,7 +6759,7 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
                 conn.lesson_runtime_candidate = None
             try:
                 await runtime.close()
-            except Exception as exc:  # pragma: no cover - teardown is best-effort
+            except Exception as exc:
                 _log("warning", f"failed lesson runtime teardown failed: {type(exc).__name__}")
             if activation is not None:
                 activation.abort_candidate()
@@ -6961,8 +6775,6 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
                 "post_enter_lesson_mode", restore_mode=previous_session_mode
             ):
                 return republish_previous
-            # No await is allowed between this final terminal check, synchronous
-            # asset activation, and the runtime swap.
             if activation is not None and candidate_identity is not None:
                 if not activation.verify_for_activation(candidate_identity) or not activation.activate_candidate(
                     candidate_identity
@@ -6977,7 +6789,6 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
             conn.lesson_runtime_candidate = None
             await start_protocol(preloaded=True)
         elif activation is not None and candidate_identity is not None:
-            # Preserve compatibility-runtime ordering: legacy start() already ran.
             if not activation.verify_for_activation(candidate_identity) or not activation.activate_candidate(
                 candidate_identity
             ):
@@ -6996,7 +6807,7 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
             conn.lesson_current_cache_key = getattr(asset_cache, "cache_key", None)
             try:
                 await republish_previous.close()
-            except Exception as exc:  # pragma: no cover - teardown is best-effort
+            except Exception as exc:
                 _log("warning", f"old lesson runtime teardown failed: {type(exc).__name__}")
     except LessonError as err:
         _set_lesson_start_status(conn, "START_REFUSED", "Robot chưa hiển thị được bài học.")
@@ -7015,10 +6826,10 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
                 activation.abort_candidate()
         try:
             await runtime.close()
-        except Exception as exc:  # pragma: no cover - teardown is best-effort
+        except Exception as exc:
             _log("warning", f"refused lesson runtime teardown failed: {type(exc).__name__}")
         return republish_previous
-    except Exception as exc:  # noqa: BLE001 - candidate failure must preserve active runtime
+    except Exception as exc:
         _set_lesson_start_status(conn, "START_REFUSED", "Robot chưa hiển thị được bài học.")
         _log("warning", f"lesson candidate crashed: {type(exc).__name__}")
         if republish_previous is None:
@@ -7035,11 +6846,166 @@ async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRunti
                 activation.abort_candidate()
         try:
             await runtime.close()
-        except Exception as close_exc:  # pragma: no cover - teardown is best-effort
+        except Exception as close_exc:
             _log("warning", f"crashed lesson runtime teardown failed: {type(close_exc).__name__}")
         return republish_previous
+
     return runtime
 
+async def _maybe_start_lesson_on_connect_impl(conn: Any) -> Optional[LessonRuntime]:
+    """S6 pull-on-connect glue (authoritative hand-off, ADR 0013 §A/§B).
+
+    Gated by the dark-rollout flag. Fetches the device's current assignment + the
+    espTft manifest from ``server.api_url`` (the Nest backend), wires the runtime,
+    and sends ``lesson_prepare``. Any failure is swallowed (logged) — the lesson
+    layer must NEVER break the connection or the voice path.
+    """
+    config = getattr(conn, "config", {}) or {}
+    _set_lesson_start_status(conn, "CHECKING_ASSIGNMENT")
+    lesson_cfg = _lesson_config(config)
+    server_cfg = _server_config(config)
+    logger = getattr(conn, "logger", None)
+    _log_context: Dict[str, Any] = {}
+
+    cap_info = await _check_connect_capabilities(conn, lesson_cfg, server_cfg, logger)
+    if not cap_info:
+        return None
+
+    _log = _create_lesson_connect_logger(conn, logger, cap_info["device_id"], _log_context)
+
+    try:
+        import httpx
+        from config import manage_api_client as backend_api
+    except Exception as exc:
+        _log("warning", f"lesson pull-on-connect unavailable: {exc}")
+        return None
+
+    from core.lesson.asset_cache import AssetCache
+    from core.lesson.forwarder import LessonEventForwarder
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(15.0),
+        limits=httpx.Limits(max_keepalive_connections=0),
+        follow_redirects=True,
+    ) as client:
+        backend_device_id, token = await _resolve_connect_identity_and_child_name(
+            client, conn, config, cap_info, logger, _log
+        )
+        if not backend_device_id or not token:
+            return None
+
+        assignment = await _fetch_and_validate_connect_assignment(
+            client, conn, cap_info, backend_device_id, token, _log_context, _log
+        )
+        if not assignment:
+            return None
+
+        replay_kind, existing_ret = await _check_local_and_durable_terminal_replay(
+            conn, client, cap_info, backend_device_id, token, assignment, logger, _log
+        )
+        if replay_kind != "none":
+            return existing_ret
+
+        manifest_pair, mismatch_existing = await _fetch_and_verify_connect_manifest(
+            client, cap_info, assignment, token, conn, _log
+        )
+        if not manifest_pair:
+            return mismatch_existing
+        manifest, new_checksum = manifest_pair
+
+    new_version = int(assignment.get("lessonVersion", 1))
+    new_assignment_version = int(assignment.get("assignmentVersion", 1))
+    existing = getattr(conn, "lesson_runtime", None)
+
+    handled, unchanged_ret, republish_previous = await _check_republish_unchanged_or_busy(
+        conn, existing, assignment, new_version, new_assignment_version, new_checksum, _log
+    )
+    if handled:
+        return unchanged_ret
+
+    gc_ok, low_space_ret, activation, candidate_identity = _run_connect_sd_gc_and_candidate(
+        conn, lesson_cfg, assignment, new_version, new_checksum, republish_previous, _log
+    )
+    if not gc_ok:
+        return low_space_ret
+
+    profile = assignment.get("profile", "espTft")
+    asset_cache = AssetCache(
+        assets=_manifest_asset_cache_inputs(manifest),
+        profile=profile,
+        asset_origin_base=lesson_cfg.get("asset_origin_base"),
+        public_base_url=lesson_asset_public_base_url(config),
+        asset_pack_local_root=lesson_cfg.get("asset_pack_local_root"),
+        asset_pack_mount_root=lesson_cfg.get("asset_pack_mount_root"),
+        lesson_key=str(assignment.get("lessonId") or "lesson"),
+        lesson_version=int(assignment.get("lessonVersion", 1)),
+        manifest_checksum=new_checksum,
+        preload_timeout_sec=_positive_float_or_default(lesson_cfg.get("preload_timeout_sec", 90), 90.0),
+        concurrency=_positive_int_or_default(lesson_cfg.get("preload_concurrency", 2), 2),
+        max_asset_bytes=_positive_int_or_default(lesson_cfg.get("max_asset_bytes", 8 * 1024 * 1024), 8 * 1024 * 1024),
+        max_total_asset_bytes=_positive_int_or_default(lesson_cfg.get("max_total_asset_bytes", 64 * 1024 * 1024), 64 * 1024 * 1024),
+        busy_check=getattr(conn, "is_realtime_busy", None),
+        logger=logger,
+    )
+    forwarder = LessonEventForwarder(
+        device_id=backend_device_id, base_url=cap_info["base_url"], token=token, logger=logger
+    )
+
+    async def _report_preload_status(report: Dict[str, Any]) -> None:
+        timeout_sec = _finite_float_or_default(lesson_cfg.get("preload_status_timeout_sec", 5.0), 5.0)
+        retry_delay = _finite_float_or_default(lesson_cfg.get("preload_status_retry_delay_sec", 1.0), 1.0)
+        max_retries = _int_or_default(lesson_cfg.get("preload_status_max_retries", 2), 2)
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_sec),
+            limits=httpx.Limits(max_keepalive_connections=0),
+            follow_redirects=True,
+        ) as report_client:
+            await backend_api.post_preload_status(
+                report_client,
+                cap_info["base_url"],
+                backend_device_id,
+                report,
+                token=token,
+                max_retries=max_retries,
+                retry_delay=retry_delay,
+            )
+
+    alarm = getattr(conn, "lesson_voice_alarm", None)
+    if alarm is None:
+        try:
+            from core.lesson.preload_voice_alarm import PreloadVoiceLatencyAlarm
+
+            alarm = PreloadVoiceLatencyAlarm(
+                disable_callback=getattr(conn, "_disable_lesson_runtime", None),
+                threshold_ms=lesson_cfg.get("voice_rt_p95_disable_ms"),
+                logger=logger,
+            )
+            conn.lesson_voice_alarm = alarm
+        except Exception as exc:
+            alarm = None
+
+    runtime = LessonRuntime(
+        conn,
+        assignment=assignment,
+        manifest=manifest,
+        asset_cache=asset_cache,
+        forwarder=forwarder,
+        manifest_checksum=new_checksum,
+        min_step_timeout_sec=lesson_cfg.get("step_timeout_floor_sec", 0),
+        alarm=alarm,
+        preload_status_reporter=_report_preload_status,
+    )
+    prior = getattr(conn, "lesson_runtime", None)
+    if prior is not None and prior is not runtime and prior is not republish_previous:
+        try:
+            await prior.close()
+        except Exception as exc:
+            _log("warning", f"prior lesson runtime teardown failed: {type(exc).__name__}")
+    conn.lesson_runtime_candidate = runtime
+
+    return await _execute_connect_candidate_activation(
+        conn, runtime, republish_previous, activation, candidate_identity, asset_cache, _log
+    )
 
 def _sd_pack_gc_for_connection(conn: Any, lesson_cfg: Dict[str, Any]) -> Any:
     mount_root = lesson_cfg.get("asset_pack_mount_root")

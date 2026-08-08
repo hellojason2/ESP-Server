@@ -1,0 +1,8 @@
+# Lizard Cyclomatic Complexity Exclusions (Minified Bundles, Vendor Assets, Third-Party)
+main/manager-web/public/generator/assets/*
+main/manager-web/dist/*
+main/manager-web/node_modules/*
+main/manager-mobile/node_modules/*
+.venv*
+.venv311/*
+__pycache__/*

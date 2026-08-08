@@ -542,71 +542,53 @@ def _normalize_storage_hil_device_allowlist(value):
         raise ValueError("lesson storage HIL device allowlist must contain one colon MAC")
     return [mac.strip().lower()]
 
-def _apply_lesson_env_overrides(config):
-    """LESSON_RUNTIME_ENABLED dark-rollout flag + lesson endpoints, so an operator
-    can enable/point the lesson runtime via env without editing config volumes.
-    RESTORED 2026-06-12 (deep-audit): the unify checkout-subtree-replace dropped
-    main's apply_env_overrides, silently disabling these documented knobs.
-    Additive + null-safe; never overwrites an author-provided lesson.api_base.
-    LESSON_RUNTIME_ENABLED -> lesson.runtime_enabled (bool parsed). If the explicit
-    flag is absent, a production-ready lesson env (course backend URL + mint secret +
-    asset origin) auto-enables the runtime so a deployed server does not hide the
-    start_lesson tool because one boolean was omitted. COURSE_BACKEND_URL (or
-    TBOT_BACKEND_API_URL) -> server.api_url AND, as a fallback, lesson.api_base
-    (runtime reads lesson.api_base first, else server.api_url). The shipped
-    lesson.api_base default is never enough to auto-enable production lessons.
-    LESSON_ASSET_ORIGIN_BASE -> lesson.asset_origin_base.
-    LESSON_ASSET_PUBLIC_BASE_URL -> lesson.asset_public_base_url.
-    LESSON_ASSET_DELIVERY_MODE -> lesson.asset_delivery_mode.
-    LESSON_ASSET_PACK_LOCAL_ROOT -> lesson.asset_pack_local_root.
-    LESSON_ASSET_PACK_MOUNT_ROOT -> lesson.asset_pack_mount_root.
-    LESSON_PRELOAD_TIMEOUT_SEC -> lesson.preload_timeout_sec.
-    LESSON_STEP_TIMEOUT_FLOOR_SEC -> lesson.step_timeout_floor_sec.
-    LESSON_VOICE_RT_P95_DISABLE_MS -> lesson.voice_rt_p95_disable_ms.
-    LESSON_MAX_ASSET_BYTES -> lesson.max_asset_bytes.
-    LESSON_MAX_TOTAL_ASSET_BYTES -> lesson.max_total_asset_bytes.
-    LESSON_SD_CACHE_QUOTA_BYTES -> lesson.sd_cache_quota_bytes.
-    LESSON_SD_GC_FREE_PERCENT -> lesson.sd_gc_free_percent.
-    LESSON_SD_PRELOAD_MIN_FREE_PERCENT -> lesson.sd_preload_min_free_percent."""
-    if not isinstance(config, Mapping):
-        return config
+def _collect_lesson_env_overrides_dict():
+    return {
+        "flag": _parse_bool_env("LESSON_RUNTIME_ENABLED"),
+        "motion_presets_flag": _parse_strict_bool_env("LESSON_MOTION_PRESETS_ENABLED"),
+        "playful_interactions_flag": _parse_strict_bool_env("LESSON_PLAYFUL_INTERACTIONS_ENABLED"),
+        "renderer_v2_flag": _parse_strict_bool_env("LESSON_RENDERER_V2_ENABLED"),
+        "renderer_v4_flag": _parse_strict_bool_env("LESSON_RENDERER_V4_ENABLED"),
+        "rollout_allowlist_raw": _clean_env("LESSON_ROLLOUT_DEVICE_ALLOWLIST"),
+        "storage_hil_allowlist_raw": _clean_env("LESSON_STORAGE_HIL_DEVICE_ALLOWLIST"),
+        "course_url": _clean_env("COURSE_BACKEND_URL") or _clean_env("TBOT_BACKEND_API_URL"),
+        "asset_origin": _clean_env("LESSON_ASSET_ORIGIN_BASE"),
+        "asset_public_base": _clean_env("LESSON_ASSET_PUBLIC_BASE_URL"),
+        "asset_delivery_mode": _clean_env("LESSON_ASSET_DELIVERY_MODE"),
+        "asset_pack_local_root": _clean_env("LESSON_ASSET_PACK_LOCAL_ROOT"),
+        "asset_pack_mount_root": _clean_env("LESSON_ASSET_PACK_MOUNT_ROOT"),
+        "preload_timeout_sec": _parse_positive_float_env("LESSON_PRELOAD_TIMEOUT_SEC"),
+        "step_timeout_floor": _clean_env("LESSON_STEP_TIMEOUT_FLOOR_SEC"),
+        "voice_rt_p95_disable_ms": _clean_env("LESSON_VOICE_RT_P95_DISABLE_MS"),
+        "max_asset_bytes": _parse_positive_int_env("LESSON_MAX_ASSET_BYTES"),
+        "max_total_asset_bytes": _parse_positive_int_env("LESSON_MAX_TOTAL_ASSET_BYTES"),
+        "sd_cache_quota_bytes": _parse_positive_int_env("LESSON_SD_CACHE_QUOTA_BYTES"),
+        "sd_gc_free_percent": _parse_percent_env("LESSON_SD_GC_FREE_PERCENT"),
+        "sd_preload_min_free_percent": _parse_percent_env("LESSON_SD_PRELOAD_MIN_FREE_PERCENT"),
+        "sample_flag": _parse_bool_env("LESSON_SAMPLE_ENABLED"),
+        "sample_asset_base": _clean_env("LESSON_SAMPLE_ASSET_BASE"),
+        "sample_step_dwell": _clean_env("LESSON_SAMPLE_STEP_DWELL_SEC"),
+        "sample_mode": _clean_env("LESSON_SAMPLE_MODE"),
+    }
 
-    flag = _parse_bool_env("LESSON_RUNTIME_ENABLED")
-    motion_presets_flag = _parse_strict_bool_env("LESSON_MOTION_PRESETS_ENABLED")
-    playful_interactions_flag = _parse_strict_bool_env("LESSON_PLAYFUL_INTERACTIONS_ENABLED")
-    renderer_v2_flag = _parse_strict_bool_env("LESSON_RENDERER_V2_ENABLED")
-    renderer_v4_flag = _parse_strict_bool_env("LESSON_RENDERER_V4_ENABLED")
-    rollout_allowlist_raw = _clean_env("LESSON_ROLLOUT_DEVICE_ALLOWLIST")
-    storage_hil_allowlist_raw = _clean_env("LESSON_STORAGE_HIL_DEVICE_ALLOWLIST")
-    course_url = _clean_env("COURSE_BACKEND_URL") or _clean_env("TBOT_BACKEND_API_URL")
-    asset_origin = _clean_env("LESSON_ASSET_ORIGIN_BASE")
-    asset_public_base = _clean_env("LESSON_ASSET_PUBLIC_BASE_URL")
-    asset_delivery_mode = _clean_env("LESSON_ASSET_DELIVERY_MODE")
-    asset_pack_local_root = _clean_env("LESSON_ASSET_PACK_LOCAL_ROOT")
-    asset_pack_mount_root = _clean_env("LESSON_ASSET_PACK_MOUNT_ROOT")
-    preload_timeout_sec = _parse_positive_float_env("LESSON_PRELOAD_TIMEOUT_SEC")
-    step_timeout_floor = _clean_env("LESSON_STEP_TIMEOUT_FLOOR_SEC")
-    voice_rt_p95_disable_ms = _clean_env("LESSON_VOICE_RT_P95_DISABLE_MS")
-    max_asset_bytes = _parse_positive_int_env("LESSON_MAX_ASSET_BYTES")
-    max_total_asset_bytes = _parse_positive_int_env("LESSON_MAX_TOTAL_ASSET_BYTES")
-    sd_cache_quota_bytes = _parse_positive_int_env("LESSON_SD_CACHE_QUOTA_BYTES")
-    sd_gc_free_percent = _parse_percent_env("LESSON_SD_GC_FREE_PERCENT")
-    sd_preload_min_free_percent = _parse_percent_env("LESSON_SD_PRELOAD_MIN_FREE_PERCENT")
-    existing_lesson = config.get("lesson")
-    existing_lesson = existing_lesson if isinstance(existing_lesson, Mapping) else {}
-    _validate_lesson_rollout_file_config(existing_lesson)
-    if storage_hil_allowlist_raw is not None:
+def _validate_lesson_sd_percentages_config(existing_lesson, env_dict):
+    raw_hil = env_dict["storage_hil_allowlist_raw"]
+    if raw_hil is not None:
         storage_hil_allowlist = _normalize_storage_hil_device_allowlist(
-            [part.strip() for part in storage_hil_allowlist_raw.split(",") if part.strip()]
+            [part.strip() for part in raw_hil.split(",") if part.strip()]
         )
     else:
         storage_hil_allowlist = _normalize_storage_hil_device_allowlist(
             existing_lesson.get("storage_hil_device_allowlist")
         )
-    effective_gc = sd_gc_free_percent if sd_gc_free_percent is not None else existing_lesson.get("sd_gc_free_percent", 20)
+    effective_gc = (
+        env_dict["sd_gc_free_percent"]
+        if env_dict["sd_gc_free_percent"] is not None
+        else existing_lesson.get("sd_gc_free_percent", 20)
+    )
     effective_preload = (
-        sd_preload_min_free_percent
-        if sd_preload_min_free_percent is not None
+        env_dict["sd_preload_min_free_percent"]
+        if env_dict["sd_preload_min_free_percent"] is not None
         else existing_lesson.get("sd_preload_min_free_percent", 5)
     )
     try:
@@ -616,169 +598,68 @@ def _apply_lesson_env_overrides(config):
         raise ValueError("lesson SD free-space percentages must be numeric")
     if not 0 < effective_preload <= effective_gc <= 100:
         raise ValueError("lesson SD percentages require 0 < preload_min <= gc_trigger <= 100")
-    # Built-in sample-lesson DEMO flag (independent of runtime_enabled; NEVER coupled to
-    # the production auto-enable below). LESSON_SAMPLE_ENABLED -> lesson.sample_lesson;
-    # LESSON_SAMPLE_ASSET_BASE -> lesson.sample_asset_base_url (optional image host).
-    sample_flag = _parse_bool_env("LESSON_SAMPLE_ENABLED")
-    sample_asset_base = _clean_env("LESSON_SAMPLE_ASSET_BASE")
-    sample_step_dwell = _clean_env("LESSON_SAMPLE_STEP_DWELL_SEC")
-    # LESSON_SAMPLE_MODE -> lesson.sample_mode ('interactive' default | 'passive' fallback).
-    sample_mode = _clean_env("LESSON_SAMPLE_MODE")
-    if (
-        flag is None
-        and not course_url
-        and not asset_origin
-        and not asset_public_base
-        and not asset_delivery_mode
-        and not asset_pack_local_root
-        and not asset_pack_mount_root
-        and preload_timeout_sec is None
-        and not step_timeout_floor
-        and not voice_rt_p95_disable_ms
-        and max_asset_bytes is None
-        and max_total_asset_bytes is None
-        and sd_cache_quota_bytes is None
-        and sd_gc_free_percent is None
-        and sd_preload_min_free_percent is None
-        and sample_flag is None
-        and not sample_asset_base
-        and not sample_step_dwell
-        and not sample_mode
-        and motion_presets_flag is None
-        and playful_interactions_flag is None
-        and renderer_v2_flag is None
-        and renderer_v4_flag is None
-        and rollout_allowlist_raw is None
-    ):
-        lesson_cfg = config.get("lesson")
-        if not isinstance(lesson_cfg, dict):
-            lesson_cfg = dict(lesson_cfg) if isinstance(lesson_cfg, Mapping) else {}
-            config["lesson"] = lesson_cfg
-        _validate_lesson_rollout_file_config(lesson_cfg)
-        lesson_cfg.setdefault("motion_presets_enabled", False)
-        lesson_cfg.setdefault("playful_interactions_enabled", False)
-        lesson_cfg.setdefault("renderer_v2_enabled", False)
-        lesson_cfg.setdefault("renderer_v4_enabled", False)
-        lesson_cfg.setdefault("rollout_device_allowlist", [])
-        lesson_cfg["storage_hil_device_allowlist"] = storage_hil_allowlist
-        configured_allowlist = lesson_cfg["rollout_device_allowlist"]
-        if not isinstance(configured_allowlist, list) or not all(
-            isinstance(item, str) for item in configured_allowlist
-        ):
-            raise ValueError("lesson.rollout_device_allowlist must be a list of device identifiers")
-        lesson_cfg["rollout_device_allowlist"] = sorted(
-            {item.strip().lower() for item in configured_allowlist if item.strip()}
-        )
-        if (
-            lesson_cfg.get("motion_presets_enabled") is True
-            or lesson_cfg.get("playful_interactions_enabled") is True
-            or lesson_cfg.get("renderer_v2_enabled") is True
-            or lesson_cfg.get("renderer_v4_enabled") is True
-            or lesson_cfg.get("sample_lesson") is True
-        ) and len(lesson_cfg.get("rollout_device_allowlist", [])) != 1:
-            raise ValueError("enabled lesson rollout controls require exactly one device")
-        return config
+    return storage_hil_allowlist
 
-    lesson_cfg = config.get("lesson")
-    if not isinstance(lesson_cfg, dict):
-        lesson_cfg = dict(lesson_cfg) if isinstance(lesson_cfg, Mapping) else {}
-        config["lesson"] = lesson_cfg
-    _validate_lesson_rollout_file_config(lesson_cfg)
+def _has_any_lesson_env_override(env):
+    return any([
+        env["flag"] is not None,
+        bool(env["course_url"]),
+        bool(env["asset_origin"]),
+        bool(env["asset_public_base"]),
+        bool(env["asset_delivery_mode"]),
+        bool(env["asset_pack_local_root"]),
+        bool(env["asset_pack_mount_root"]),
+        env["preload_timeout_sec"] is not None,
+        bool(env["step_timeout_floor"]),
+        bool(env["voice_rt_p95_disable_ms"]),
+        env["max_asset_bytes"] is not None,
+        env["max_total_asset_bytes"] is not None,
+        env["sd_cache_quota_bytes"] is not None,
+        env["sd_gc_free_percent"] is not None,
+        env["sd_preload_min_free_percent"] is not None,
+        env["sample_flag"] is not None,
+        bool(env["sample_asset_base"]),
+        bool(env["sample_step_dwell"]),
+        bool(env["sample_mode"]),
+        env["motion_presets_flag"] is not None,
+        env["playful_interactions_flag"] is not None,
+        env["renderer_v2_flag"] is not None,
+        env["renderer_v4_flag"] is not None,
+        env["rollout_allowlist_raw"] is not None,
+    ])
+
+def _apply_lesson_rollout_flags(lesson_cfg, env_dict, storage_hil_allowlist):
     lesson_cfg.setdefault("motion_presets_enabled", False)
     lesson_cfg.setdefault("playful_interactions_enabled", False)
     lesson_cfg.setdefault("renderer_v2_enabled", False)
     lesson_cfg.setdefault("renderer_v4_enabled", False)
     lesson_cfg["storage_hil_device_allowlist"] = storage_hil_allowlist
-    if flag is not None:
-        lesson_cfg["runtime_enabled"] = flag
-    lesson_cfg["motion_presets_enabled"] = (
-        motion_presets_flag
-        if motion_presets_flag is not None
-        else lesson_cfg["motion_presets_enabled"]
-    )
-    lesson_cfg["playful_interactions_enabled"] = (
-        playful_interactions_flag
-        if playful_interactions_flag is not None
-        else lesson_cfg["playful_interactions_enabled"]
-    )
-    lesson_cfg["renderer_v2_enabled"] = (
-        renderer_v2_flag
-        if renderer_v2_flag is not None
-        else lesson_cfg["renderer_v2_enabled"]
-    )
-    lesson_cfg["renderer_v4_enabled"] = (
-        renderer_v4_flag
-        if renderer_v4_flag is not None
-        else lesson_cfg["renderer_v4_enabled"]
-    )
-    if rollout_allowlist_raw is not None:
+
+    if env_dict["flag"] is not None:
+        lesson_cfg["runtime_enabled"] = env_dict["flag"]
+    if env_dict["motion_presets_flag"] is not None:
+        lesson_cfg["motion_presets_enabled"] = env_dict["motion_presets_flag"]
+    if env_dict["playful_interactions_flag"] is not None:
+        lesson_cfg["playful_interactions_enabled"] = env_dict["playful_interactions_flag"]
+    if env_dict["renderer_v2_flag"] is not None:
+        lesson_cfg["renderer_v2_enabled"] = env_dict["renderer_v2_flag"]
+    if env_dict["renderer_v4_flag"] is not None:
+        lesson_cfg["renderer_v4_enabled"] = env_dict["renderer_v4_flag"]
+
+    raw_allowlist = env_dict["rollout_allowlist_raw"]
+    if raw_allowlist is not None:
         lesson_cfg["rollout_device_allowlist"] = sorted(
-            {item.strip().lower() for item in rollout_allowlist_raw.split(",") if item.strip()}
+            {item.strip().lower() for item in raw_allowlist.split(",") if item.strip()}
         )
     else:
-        configured_allowlist = lesson_cfg.get("rollout_device_allowlist", [])
-        if not isinstance(configured_allowlist, list) or not all(
-            isinstance(item, str) for item in configured_allowlist
-        ):
+        configured = lesson_cfg.get("rollout_device_allowlist", [])
+        if not isinstance(configured, list) or not all(isinstance(i, str) for i in configured):
             raise ValueError("lesson.rollout_device_allowlist must be a list of device identifiers")
         lesson_cfg["rollout_device_allowlist"] = sorted(
-            {item.strip().lower() for item in configured_allowlist if item.strip()}
+            {item.strip().lower() for item in configured if item.strip()}
         )
-    if asset_origin:
-        lesson_cfg["asset_origin_base"] = asset_origin.rstrip("/")
-    if asset_public_base:
-        lesson_cfg["asset_public_base_url"] = asset_public_base.rstrip("/")
-    if asset_delivery_mode:
-        lesson_cfg["asset_delivery_mode"] = asset_delivery_mode
-    if asset_pack_local_root:
-        lesson_cfg["asset_pack_local_root"] = asset_pack_local_root.rstrip("/")
-    if asset_pack_mount_root:
-        lesson_cfg["asset_pack_mount_root"] = asset_pack_mount_root.rstrip("/")
-    if preload_timeout_sec is not None:
-        lesson_cfg["preload_timeout_sec"] = preload_timeout_sec
-    if step_timeout_floor:
-        try:
-            lesson_cfg["step_timeout_floor_sec"] = max(0.0, float(step_timeout_floor))
-        except ValueError:
-            pass
-    if voice_rt_p95_disable_ms:
-        try:
-            lesson_cfg["voice_rt_p95_disable_ms"] = max(0.0, float(voice_rt_p95_disable_ms))
-        except ValueError:
-            pass
-    if max_asset_bytes is not None:
-        lesson_cfg["max_asset_bytes"] = max_asset_bytes
-    if max_total_asset_bytes is not None:
-        lesson_cfg["max_total_asset_bytes"] = max_total_asset_bytes
-    if sd_cache_quota_bytes is not None:
-        lesson_cfg["sd_cache_quota_bytes"] = sd_cache_quota_bytes
-    if sd_gc_free_percent is not None:
-        lesson_cfg["sd_gc_free_percent"] = sd_gc_free_percent
-    if sd_preload_min_free_percent is not None:
-        lesson_cfg["sd_preload_min_free_percent"] = sd_preload_min_free_percent
-    if sample_flag is not None:
-        lesson_cfg["sample_lesson"] = sample_flag
-    if sample_asset_base:
-        lesson_cfg["sample_asset_base_url"] = sample_asset_base.rstrip("/")
-    if sample_step_dwell:
-        try:
-            lesson_cfg["sample_step_dwell_sec"] = max(0.0, float(sample_step_dwell))
-        except ValueError:
-            pass
-    if sample_mode:
-        lesson_cfg["sample_mode"] = sample_mode.strip().lower()
 
-    if course_url:
-        normalized = course_url.rstrip("/")
-        server_cfg = config.get("server")
-        if not isinstance(server_cfg, Mapping):
-            server_cfg = {}
-            config["server"] = server_cfg
-        server_cfg["api_url"] = normalized
-        # An EXPLICIT COURSE_BACKEND_URL/TBOT_BACKEND_API_URL is the operator's
-        # production backend and MUST win over any shipped/stale committed
-        # lesson.api_base default, so the runtime never pulls from a stale endpoint.
-        lesson_cfg["api_base"] = normalized
+def _validate_lesson_rollout_single_device(lesson_cfg):
     if (
         lesson_cfg.get("motion_presets_enabled") is True
         or lesson_cfg.get("playful_interactions_enabled") is True
@@ -787,16 +668,117 @@ def _apply_lesson_env_overrides(config):
         or lesson_cfg.get("sample_lesson") is True
     ) and len(lesson_cfg.get("rollout_device_allowlist", [])) != 1:
         raise ValueError("enabled lesson rollout controls require exactly one device")
-    # Auto-enable ONLY when an EXPLICIT backend URL env (course_url) is present — the
-    # shipped lesson.api_base / server.api_url default is deliberately never enough to
-    # arm production lessons (dark-by-default; see docstring + boot-guard).
-    if flag is None and not lesson_cfg.get("runtime_enabled") and course_url:
+
+def _apply_lesson_asset_and_sample_overrides(lesson_cfg, env):
+    for key, attr in [
+        ("asset_origin", "asset_origin_base"),
+        ("asset_public_base", "asset_public_base_url"),
+        ("asset_pack_local_root", "asset_pack_local_root"),
+        ("asset_pack_mount_root", "asset_pack_mount_root"),
+        ("sample_asset_base", "sample_asset_base_url"),
+    ]:
+        if env[key]:
+            lesson_cfg[attr] = env[key].rstrip("/")
+
+    if env["asset_delivery_mode"]:
+        lesson_cfg["asset_delivery_mode"] = env["asset_delivery_mode"]
+    if env["preload_timeout_sec"] is not None:
+        lesson_cfg["preload_timeout_sec"] = env["preload_timeout_sec"]
+
+    for key, attr in [
+        ("max_asset_bytes", "max_asset_bytes"),
+        ("max_total_asset_bytes", "max_total_asset_bytes"),
+        ("sd_cache_quota_bytes", "sd_cache_quota_bytes"),
+        ("sd_gc_free_percent", "sd_gc_free_percent"),
+        ("sd_preload_min_free_percent", "sd_preload_min_free_percent"),
+    ]:
+        if env[key] is not None:
+            lesson_cfg[attr] = env[key]
+
+    if env["step_timeout_floor"]:
+        try:
+            lesson_cfg["step_timeout_floor_sec"] = max(0.0, float(env["step_timeout_floor"]))
+        except ValueError:
+            pass
+    if env["voice_rt_p95_disable_ms"]:
+        try:
+            lesson_cfg["voice_rt_p95_disable_ms"] = max(0.0, float(env["voice_rt_p95_disable_ms"]))
+        except ValueError:
+            pass
+    if env["sample_flag"] is not None:
+        lesson_cfg["sample_lesson"] = env["sample_flag"]
+    if env["sample_step_dwell"]:
+        try:
+            lesson_cfg["sample_step_dwell_sec"] = max(0.0, float(env["sample_step_dwell"]))
+        except ValueError:
+            pass
+    if env["sample_mode"]:
+        lesson_cfg["sample_mode"] = env["sample_mode"].strip().lower()
+
+def _apply_no_env_override_defaults(lesson_cfg, storage_hil_allowlist):
+    lesson_cfg.setdefault("motion_presets_enabled", False)
+    lesson_cfg.setdefault("playful_interactions_enabled", False)
+    lesson_cfg.setdefault("renderer_v2_enabled", False)
+    lesson_cfg.setdefault("renderer_v4_enabled", False)
+    lesson_cfg.setdefault("rollout_device_allowlist", [])
+    lesson_cfg["storage_hil_device_allowlist"] = storage_hil_allowlist
+    configured = lesson_cfg["rollout_device_allowlist"]
+    if not isinstance(configured, list) or not all(isinstance(i, str) for i in configured):
+        raise ValueError("lesson.rollout_device_allowlist must be a list of device identifiers")
+    lesson_cfg["rollout_device_allowlist"] = sorted(
+        {item.strip().lower() for item in configured if item.strip()}
+    )
+    _validate_lesson_rollout_single_device(lesson_cfg)
+
+def _apply_course_url_and_auto_enable(config, lesson_cfg, env):
+    course_url = env["course_url"]
+    if course_url:
+        normalized = course_url.rstrip("/")
+        server_cfg = config.get("server")
+        if not isinstance(server_cfg, Mapping):
+            server_cfg = {}
+            config["server"] = server_cfg
+        server_cfg["api_url"] = normalized
+        lesson_cfg["api_base"] = normalized
+
+    _validate_lesson_rollout_single_device(lesson_cfg)
+
+    if env["flag"] is None and not lesson_cfg.get("runtime_enabled") and course_url:
         server_cfg = config.get("server")
         api_base = lesson_cfg.get("api_base")
         if not api_base and isinstance(server_cfg, Mapping):
             api_base = server_cfg.get("api_url")
         if _clean_env("TBOT_DEVICE_MINT_SECRET") and lesson_cfg.get("asset_origin_base") and api_base:
             lesson_cfg["runtime_enabled"] = True
+
+def _apply_lesson_env_overrides(config):
+    """LESSON_RUNTIME_ENABLED dark-rollout flag + lesson endpoints, so an operator
+    can enable/point the lesson runtime via env without editing config volumes.
+    Additive + null-safe; never overwrites an author-provided lesson.api_base.
+    """
+    if not isinstance(config, Mapping):
+        return config
+
+    env = _collect_lesson_env_overrides_dict()
+    existing_lesson = config.get("lesson")
+    existing_lesson = existing_lesson if isinstance(existing_lesson, Mapping) else {}
+    _validate_lesson_rollout_file_config(existing_lesson)
+    storage_hil_allowlist = _validate_lesson_sd_percentages_config(existing_lesson, env)
+
+    lesson_cfg = config.get("lesson")
+    if not isinstance(lesson_cfg, dict):
+        lesson_cfg = dict(lesson_cfg) if isinstance(lesson_cfg, Mapping) else {}
+        config["lesson"] = lesson_cfg
+    _validate_lesson_rollout_file_config(lesson_cfg)
+
+    if not _has_any_lesson_env_override(env):
+        _apply_no_env_override_defaults(lesson_cfg, storage_hil_allowlist)
+        return config
+
+    _apply_lesson_rollout_flags(lesson_cfg, env, storage_hil_allowlist)
+    _apply_lesson_asset_and_sample_overrides(lesson_cfg, env)
+    _apply_course_url_and_auto_enable(config, lesson_cfg, env)
+
     return config
 
 def _apply_connection_env_overrides(config):
@@ -819,11 +801,7 @@ def _split_csv_env(name):
         return []
     return [part.strip() for part in raw.split(",") if part.strip()]
 
-def _apply_voice_env_overrides(config):
-    """Let production env force Google Live when manager-api config is stale."""
-    if not isinstance(config, Mapping):
-        return config
-
+def _apply_google_live_voice_mode_override(config):
     voice_mode = _clean_env("TBOT_VOICE_MODE")
     google_live_enabled = _parse_bool_env("TBOT_GOOGLE_LIVE_ENABLED")
     force_google_live = (
@@ -838,11 +816,7 @@ def _apply_voice_env_overrides(config):
         current_voice_mode["fallback_to_classic_on_error"] = False
         config["voice_mode"] = current_voice_mode
 
-    google_live = config.get("google_live")
-    if not isinstance(google_live, Mapping):
-        google_live = {}
-        config["google_live"] = google_live
-
+def _apply_google_live_settings_overrides(google_live):
     api_key = resolve_google_live_env_api_key()
     if api_key:
         google_live["api_key"] = api_key
@@ -859,6 +833,7 @@ def _apply_voice_env_overrides(config):
     if session_resumption_enabled is not None:
         google_live["session_resumption_enabled"] = session_resumption_enabled
 
+def _apply_wakeup_words_overrides(config):
     extra_wake_words = _split_csv_env("TBOT_WAKEUP_WORDS")
     if extra_wake_words:
         existing = config.get("wakeup_words")
@@ -871,6 +846,21 @@ def _apply_voice_env_overrides(config):
                 existing.append(word)
                 seen.add(key)
         config["wakeup_words"] = existing
+
+def _apply_voice_env_overrides(config):
+    """Let production env force Google Live when manager-api config is stale."""
+    if not isinstance(config, Mapping):
+        return config
+
+    _apply_google_live_voice_mode_override(config)
+
+    google_live = config.get("google_live")
+    if not isinstance(google_live, Mapping):
+        google_live = {}
+        config["google_live"] = google_live
+
+    _apply_google_live_settings_overrides(google_live)
+    _apply_wakeup_words_overrides(config)
     return config
 
 def _assert_lesson_runtime_boot_safe(config):
@@ -902,12 +892,7 @@ def _assert_lesson_runtime_boot_safe(config):
             "so verified lesson assets can be materialized before firmware reads sd:// paths"
         )
 
-def _assert_production_boot_safe(config):
-    if _clean_env("NODE_ENV") != "production":
-        return
-    if not isinstance(config, Mapping):
-        config = {}
-
+def _assert_production_server_auth(config):
     server_cfg = config.get("server")
     auth_cfg = server_cfg.get("auth") if isinstance(server_cfg, Mapping) else None
     auth_enabled = auth_cfg.get("enabled") if isinstance(auth_cfg, Mapping) else None
@@ -917,6 +902,7 @@ def _assert_production_boot_safe(config):
     if not isinstance(auth_key, str) or not auth_key.strip():
         raise RuntimeError("production boot requires non-empty server.auth.auth_key")
 
+def _assert_production_env_prerequisites():
     missing = [
         name
         for name in (
@@ -938,6 +924,9 @@ def _assert_production_boot_safe(config):
         raise RuntimeError("ADMIN_AUTH_DISABLED must not be true in production")
     if _parse_bool_env("TBOT_BYPASS_VOICE_CONSENT") is True:
         raise RuntimeError("production boot forbids voice consent bypass: TBOT_BYPASS_VOICE_CONSENT")
+
+def _assert_production_factory_and_bypass_safety(config):
+    server_cfg = config.get("server")
     if isinstance(server_cfg, Mapping):
         if server_cfg.get("factory_test_claimed_all") is True:
             raise RuntimeError("production boot forbids server.factory_test_claimed_all=true")
@@ -951,6 +940,8 @@ def _assert_production_boot_safe(config):
             voice_consent_bypass_devices = [voice_consent_bypass_devices]
         if any(str(device).strip() for device in voice_consent_bypass_devices):
             raise RuntimeError("production boot forbids server.voice_consent_bypass_devices in production")
+
+def _assert_production_google_live_config(config):
     voice_mode = config.get("voice_mode")
     if not isinstance(voice_mode, Mapping) or voice_mode.get("type") != "google_live":
         raise RuntimeError("production boot requires voice_mode.type=google_live")
@@ -973,8 +964,18 @@ def _assert_production_boot_safe(config):
             "production boot requires "
             f"google_live.language_code={GOOGLE_LIVE_DEFAULTS['language_code']}"
         )
-    _assert_production_google_live_aec_ready(config)
 
+def _assert_production_boot_safe(config):
+    if _clean_env("NODE_ENV") != "production":
+        return
+    if not isinstance(config, Mapping):
+        config = {}
+
+    _assert_production_server_auth(config)
+    _assert_production_env_prerequisites()
+    _assert_production_factory_and_bypass_safety(config)
+    _assert_production_google_live_config(config)
+    _assert_production_google_live_aec_ready(config)
 
 def _assert_production_google_live_aec_ready(config):
     voice_mode = config.get("voice_mode") if isinstance(config, Mapping) else None

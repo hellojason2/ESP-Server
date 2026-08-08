@@ -1482,12 +1482,7 @@ class ConnectionHandler:
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"Background initialization failed: {e}")
 
-    async def _initialize_private_config_async(self):
-        """Fetch differentiated config from API asynchronously (async version, does not block main loop)"""
-        if not self.read_config_from_api:
-            self.need_bind = False
-            self.bind_completed_event.set()
-            return
+    async def _fetch_private_config_raw(self):
         try:
             begin_time = time.time()
             private_config = await get_private_config_from_api(
@@ -1500,9 +1495,7 @@ class ConnectionHandler:
                 f"{time.time() - begin_time} seconds, async differentiated config fetched successfully: {json.dumps(_private_config_log_summary(filter_sensitive_info(private_config)), ensure_ascii=False)}"
             )
             self.need_bind = False
-            if self.stop_event.is_set():  # pragma: no cover - race guard after private config fetch
-                self.bind_completed_event.set()
-                return
+            return private_config
         except DeviceNotFoundException as e:
             if self.config.get("allow_device_config_fallback"):
                 self.need_bind = False
@@ -1513,63 +1506,58 @@ class ConnectionHandler:
             else:
                 self.need_bind = True
                 private_config = {}
+            return private_config
         except DeviceBindException as e:
             self.need_bind = True
             self.bind_code = e.bind_code
-            private_config = {}
+            return {}
         except Exception as e:
             self.need_bind = True
             self.logger.bind(tag=TAG).error(f"Async differential config fetch failed: {e}")
-            private_config = {}
+            return {}
 
-        init_llm, init_tts, init_memory, init_intent = (
-            False,
-            False,
-            False,
-            False,
-        )
-
+    def _apply_private_config_audio_modules(self, private_config):
         init_vad = check_vad_update(self.common_config, private_config)
         init_asr = check_asr_update(self.common_config, private_config)
+        init_tts = private_config.get("TTS") is not None
+        init_llm = private_config.get("LLM") is not None
+        init_memory = private_config.get("Memory") is not None
 
         if init_vad:
             self.config["VAD"] = private_config["VAD"]
-            self.config["selected_module"]["VAD"] = private_config["selected_module"][
-                "VAD"
-            ]
+            self.config["selected_module"]["VAD"] = private_config["selected_module"]["VAD"]
         if init_asr:
             self.config["ASR"] = private_config["ASR"]
-            self.config["selected_module"]["ASR"] = private_config["selected_module"][
-                "ASR"
-            ]
-        if private_config.get("TTS", None) is not None:
-            init_tts = True
+            self.config["selected_module"]["ASR"] = private_config["selected_module"]["ASR"]
+        if init_tts:
             self.config["TTS"] = private_config["TTS"]
-            self.config["selected_module"]["TTS"] = private_config["selected_module"][
-                "TTS"
-            ]
-        if private_config.get("LLM", None) is not None:
-            init_llm = True
+            self.config["selected_module"]["TTS"] = private_config["selected_module"]["TTS"]
+        if init_llm:
             self.config["LLM"] = private_config["LLM"]
-            self.config["selected_module"]["LLM"] = private_config["selected_module"][
-                "LLM"
-            ]
-        if private_config.get("VLLM", None) is not None:
+            self.config["selected_module"]["LLM"] = private_config["selected_module"]["LLM"]
+        if private_config.get("VLLM") is not None:
             self.config["VLLM"] = private_config["VLLM"]
-            self.config["selected_module"]["VLLM"] = private_config["selected_module"][
-                "VLLM"
-            ]
-        if private_config.get("Memory", None) is not None:
-            init_memory = True
+            self.config["selected_module"]["VLLM"] = private_config["selected_module"]["VLLM"]
+        if init_memory:
             self.config["Memory"] = private_config["Memory"]
-            self.config["selected_module"]["Memory"] = private_config[
-                "selected_module"
-            ]["Memory"]
-        if private_config.get("Intent", None) is not None:
-            init_intent = True
-            # Merge instead of wholesale replace so config.yaml profiles
-            # (e.g. Intent.function_call.functions used by Google Live)
-            # are preserved alongside API-provided ones.
+            self.config["selected_module"]["Memory"] = private_config["selected_module"]["Memory"]
+
+        return init_vad, init_asr, init_llm, init_tts, init_memory
+
+    def _apply_private_config_plugins(self, private_config, model_intent):
+        if model_intent and model_intent != "Intent_nointent":
+            plugin_from_server = private_config.get("plugins", {})
+            if not isinstance(plugin_from_server, dict):
+                plugin_from_server = {}
+            for plugin, config_str in plugin_from_server.items():
+                plugin_from_server[plugin] = json.loads(config_str)
+            self.config["plugins"] = plugin_from_server
+            functions = list(plugin_from_server.keys())
+            self.config["Intent"][self.config["selected_module"]["Intent"]]["functions"] = functions
+
+    def _apply_private_config_intent_and_plugins(self, private_config):
+        init_intent = private_config.get("Intent") is not None
+        if init_intent:
             self.config["Intent"] = merge_configs(
                 self.config.get("Intent", {}) or {},
                 private_config["Intent"],
@@ -1584,76 +1572,61 @@ class ConnectionHandler:
                 model_intent = self.config.get("selected_module", {}).get("Intent")
             if model_intent:
                 self.config["selected_module"]["Intent"] = model_intent
-            # Load plugin config
-            if model_intent and model_intent != "Intent_nointent":
-                plugin_from_server = private_config.get("plugins", {})
-                if not isinstance(plugin_from_server, dict):
-                    plugin_from_server = {}
-                for plugin, config_str in plugin_from_server.items():
-                    plugin_from_server[plugin] = json.loads(config_str)
-                self.config["plugins"] = plugin_from_server
-                functions = list(plugin_from_server.keys())
-                self.config["Intent"][self.config["selected_module"]["Intent"]][
-                    "functions"
-                ] = functions
-        if private_config.get("prompt", None) is not None:
-            self.config["prompt"] = private_config["prompt"]
-        if private_config.get("child_profile", None) is not None:
-            self.config["child_profile"] = private_config["child_profile"]
-        # Get VoiceprintInfo
-        if private_config.get("voiceprint", None) is not None:
-            self.config["voiceprint"] = private_config["voiceprint"]
-        if private_config.get("summaryMemory", None) is not None:
-            self.config["summaryMemory"] = private_config["summaryMemory"]
-        if private_config.get("device_max_output_size", None) is not None:
-            self.max_output_size = int(private_config["device_max_output_size"])
-        if private_config.get("chat_history_conf", None) is not None:
-            self.chat_history_conf = int(private_config["chat_history_conf"])
-        if private_config.get("mcp_endpoint", None) is not None:
-            self.config["mcp_endpoint"] = private_config["mcp_endpoint"]
-        if private_config.get("context_providers", None) is not None:
-            self.config["context_providers"] = private_config["context_providers"]
-        if private_config.get("voice_mode", None) is not None:
-            self.config["voice_mode"] = private_config["voice_mode"]
-        if private_config.get("google_live", None) is not None:
-            # Merge so config.yaml google_live defaults (incl. functions
-            # override) survive API config injection.
+            self._apply_private_config_plugins(private_config, model_intent)
+
+        for key in ("prompt", "child_profile", "voiceprint", "summaryMemory", "mcp_endpoint", "context_providers", "voice_mode"):
+            if private_config.get(key) is not None:
+                self.config[key] = private_config[key]
+
+        if private_config.get("google_live") is not None:
             self.config["google_live"] = merge_configs(
                 self.config.get("google_live", {}) or {},
                 private_config["google_live"],
             )
-        if private_config.get("lesson", None) is not None:
-            private_lesson = private_config["lesson"]
-            if isinstance(private_lesson, dict):
-                self.config["lesson"] = merge_configs(
-                    self.config.get("lesson", {}) or {},
-                    private_lesson,
-                )
+        if isinstance(private_config.get("lesson"), dict):
+            self.config["lesson"] = merge_configs(
+                self.config.get("lesson", {}) or {},
+                private_config["lesson"],
+            )
+        return init_intent
+
+    async def _initialize_private_config_async(self):
+        """Fetch differentiated config from API asynchronously (async version, does not block main loop)"""
+        if not self.read_config_from_api:
+            self.need_bind = False
+            self.bind_completed_event.set()
+            return
+
+        private_config = await self._fetch_private_config_raw()
+        if self.stop_event.is_set():
+            self.bind_completed_event.set()
+            return
+
+        init_vad, init_asr, init_llm, init_tts, init_memory = self._apply_private_config_audio_modules(private_config)
+        init_intent = self._apply_private_config_intent_and_plugins(private_config)
+
+        if private_config.get("device_max_output_size") is not None:
+            self.max_output_size = int(private_config["device_max_output_size"])
+        if private_config.get("chat_history_conf") is not None:
+            self.chat_history_conf = int(private_config["chat_history_conf"])
+
         self.config = normalize_voice_config(self.config)
-
         voice_mode_config = self.config.get("voice_mode", {})
-        if (
-                isinstance(voice_mode_config, dict)
-                and voice_mode_config.get("type") == "google_live"
-        ):
+        if isinstance(voice_mode_config, dict) and voice_mode_config.get("type") == "google_live":
             self.bind_completed_event.set()
             return
 
-        # InjectReplacement wordto TTS Module Config
-        if private_config.get("correct_words", None) is not None:
-            select_tts_module = self.config["selected_module"]["TTS"]
-            self.config["TTS"][select_tts_module]["correct_words"] = private_config[
-                "correct_words"
-            ]
+        if private_config.get("correct_words") is not None:
+            select_tts = self.config["selected_module"]["TTS"]
+            self.config["TTS"][select_tts]["correct_words"] = private_config["correct_words"]
 
-        if self.stop_event.is_set():  # pragma: no cover - race guard before component init
+        if self.stop_event.is_set():
             self.bind_completed_event.set()
             return
 
-        # Use run_in_executor Execute in thread pool initialize_modules, avoid blocking main loop
         try:
             modules = await self.loop.run_in_executor(
-                None,  # Use default thread pool
+                None,
                 initialize_modules,
                 self.logger,
                 private_config,
@@ -1667,21 +1640,15 @@ class ConnectionHandler:
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"Component initialization failed: {e}")
             modules = {}
-        if self.stop_event.is_set():  # pragma: no cover - race guard after component init
+
+        if self.stop_event.is_set():
             self.bind_completed_event.set()
             return
-        if modules.get("tts", None) is not None:
-            self.tts = modules["tts"]
-        if modules.get("vad", None) is not None:
-            self.vad = modules["vad"]
-        if modules.get("asr", None) is not None:
-            self.asr = modules["asr"]
-        if modules.get("llm", None) is not None:
-            self.llm = modules["llm"]
-        if modules.get("intent", None) is not None:
-            self.intent = modules["intent"]
-        if modules.get("memory", None) is not None:
-            self.memory = modules["memory"]
+
+        for mod_name in ("tts", "vad", "asr", "llm", "intent", "memory"):
+            if modules.get(mod_name) is not None:
+                setattr(self, mod_name, modules[mod_name])
+
         self.bind_completed_event.set()
 
     def _initialize_memory(self):
@@ -1780,20 +1747,13 @@ class ConnectionHandler:
         # Update Systempromptto Context
         self.dialogue.update_system_message(self.prompt)
 
-    def chat(self, query, depth=0):
-        # Savecurrent tasksentence_idTo local variable, avoid being overwritten by new task
-        current_sentence_id = None
-
+    def _init_chat_session(self, query, depth):
         if query is not None:
             self.logger.bind(tag=TAG).info(f"LLM received user message: {query}")
 
-        if self._google_live_mode_configured():
-            return None
-
-        # Create new when topmostSession IDAnd sendFIRSTRequest
         if depth == 0:
             current_sentence_id = str(uuid.uuid4().hex)
-            self.sentence_id = current_sentence_id  # Update shared attributes
+            self.sentence_id = current_sentence_id
             self.dialogue.put(Message(role="user", content=query))
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
@@ -1803,306 +1763,128 @@ class ConnectionHandler:
                 )
             )
         else:
-            # During recursive call, use currentsentence_id
             current_sentence_id = self.sentence_id
 
-        # Set max recursion depth to avoid infinite loop. Can adjust based on actual needs
         MAX_DEPTH = 5
-        force_final_answer = False  # Mark whether force final answer
-
+        force_final_answer = False
         if depth >= MAX_DEPTH:
             self.logger.bind(tag=TAG).debug(
                 f"Max tool call depth {MAX_DEPTH} reached, force answer based on existing info"
             )
             force_final_answer = True
-            # Add system instruction, require LLM Based on ExistingInfoAnswer
             self.dialogue.put(
                 Message(
                     role="user",
                     content="[System Prompt] Max tool call limit reached. Based on all info obtained so far, give final answer directly. Do not try to call any more tools.",
                 )
             )
+        return current_sentence_id, force_final_answer
 
-        # Define intent functions
+    def _select_chat_functions(self, depth, force_final_answer):
         functions = None
-        # When reaching max depth,DisableTool call, force LLM Answer Directly
         if (
-                self.intent_type == "function_call"
-                and hasattr(self, "func_handler")
-                and not force_final_answer
+            self.intent_type == "function_call"
+            and hasattr(self, "func_handler")
+            and not force_final_answer
         ):
             functions = list(self.func_handler.get_functions())
-            # 仅在第一层调用时注入 direct_answer 虚拟工具
-            # 递归调用（depth>0）不注入，避免模型在生成文本回复时再次调 direct_answer 导致循环
             if functions is not None and depth == 0:
                 functions.append(DIRECT_ANSWER_TOOL)
+        return functions
 
-        response_message = []
+    def _process_direct_answer_tool_calls(self, tool_calls_list, current_sentence_id, depth):
+        direct_answer_calls = [tc for tc in tool_calls_list if tc["name"] == "direct_answer"]
+        real_tool_calls = [tc for tc in tool_calls_list if tc["name"] != "direct_answer"]
 
-        try:
-            # Use conversation with memory
-            memory_str = None
-            # Only whenqueryQuery memory when non-empty (means user asks)
-            if self.memory is not None and query:
-                future = asyncio.run_coroutine_threadsafe(
-                    self.memory.query_memory(query), self.loop
-                )
-                memory_str = future.result()
-
-            if self.intent_type == "function_call" and functions is not None:
-                # Use SupportfunctionsofstreamingInterface
-                llm_responses = self.llm.response_with_functions(
-                    self.session_id,
-                    self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self.config.get("voiceprint", {})
-                    ),
-                    functions=functions,
-                )
-            else:
-                llm_responses = self.llm.response(
-                    self.session_id,
-                    self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self.config.get("voiceprint", {})
-                    ),
-                )
-        except Exception as e:
-            self.logger.bind(tag=TAG).error(f"LLM processing error {query}: {e}")
-            if depth == 0 and self.tts is not None:
-                self.tts.tts_text_queue.put(
-                    TTSMessageDTO(
-                        sentence_id=current_sentence_id,
-                        sentence_type=SentenceType.LAST,
-                        content_type=ContentType.ACTION,
-                    )
-                )
-            return None
-
-        # Handle StreamingResponse
-        tool_call_flag = False
-        # Support multiple parallel tool calls - Use list storage
-        tool_calls_list = []  # Format: [{"id": "", "name": "", "arguments": ""}]
-        content_arguments = ""
-        emotion_flag = True
-        try:
-            for response in llm_responses:
-                if self.client_abort:
-                    break
-                if self.intent_type == "function_call" and functions is not None:
-                    content, tools_call = response
-                    if "content" in response:  # pragma: no cover - SDK dict chunk compatibility path
-                        content = response["content"]
-                        tools_call = None
-                    if content is not None and len(content) > 0:
-                        content_arguments += content
-
-                    if not tool_call_flag and content_arguments.startswith("<tool_call>"):
-                        # print("content_arguments", content_arguments)
-                        tool_call_flag = True
-
-                    if tools_call is not None and len(tools_call) > 0:
-                        tool_call_flag = True
-                        self._merge_tool_calls(tool_calls_list, tools_call)
-
-                    # Streaming Extract direct_answer of response parameters, send in real time TTS
-                    # Use safe buffer to prevent JSON Closing symbol leaks to TTS
-                    _DA_STREAM_BUFFER = 5
-                    for tc in tool_calls_list:
-                        if tc["name"] == "direct_answer" and tc.get("arguments"):
-                            da_text = self._extract_direct_answer_response(tc["arguments"])
-                            sent_len = tc.get("_da_sent", 0)
-                            if da_text and len(da_text) > sent_len:
-                                safe_end = max(sent_len, len(da_text) - _DA_STREAM_BUFFER)
-                                if safe_end > sent_len:
-                                    new_part = da_text[sent_len:safe_end]
-                                    # Clean delta may leak in JSON Close Garbage
-                                    new_part = self._clean_response_garbage(new_part)
-                                    if new_part:
-                                        tc["_da_sent"] = safe_end
-                                        self.tts.tts_text_queue.put(
-                                            TTSMessageDTO(
-                                                sentence_id=current_sentence_id,
-                                                sentence_type=SentenceType.MIDDLE,
-                                                content_type=ContentType.TEXT,
-                                                content_detail=new_part,
-                                            )
-                                        )
-                else:
-                    content = response
-
-                # inllmGet emotion emoji from reply, only get once at start of one dialog round
-                if emotion_flag and content is not None and content.strip():
-                    if (self.features or {}).get("emoji", True):
-                        asyncio.run_coroutine_threadsafe(
-                            textUtils.get_emotion(self, content),
-                            self.loop,
-                        )
-                    emotion_flag = False
-
-                if content is not None and len(content) > 0:
-                    if not tool_call_flag:
-                        response_message.append(content)
-                        self.tts.tts_text_queue.put(
-                            TTSMessageDTO(
-                                sentence_id=current_sentence_id,
-                                sentence_type=SentenceType.MIDDLE,
-                                content_type=ContentType.TEXT,
-                                content_detail=content,
-                            )
-                        )
-        except Exception as e:
-            self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
-            self.tts.tts_text_queue.put(
-                TTSMessageDTO(
-                    sentence_id=current_sentence_id,
-                    sentence_type=SentenceType.MIDDLE,
-                    content_type=ContentType.TEXT,
-                    content_detail=get_system_error_response(self.config),
-                )
+        if direct_answer_calls:
+            self.logger.bind(tag=TAG).debug(
+                f"Model selected direct_answer, streaming already played, write to dialogue history"
             )
-            if depth == 0:
-                self.tts.tts_text_queue.put(
-                    TTSMessageDTO(
-                        sentence_id=current_sentence_id,
-                        sentence_type=SentenceType.LAST,
-                        content_type=ContentType.ACTION,
-                    )
-                )
-            return
-        # Processfunction call
-        if tool_call_flag:
-            bHasError = False
-            # Handle text-based tool call format
-            if len(tool_calls_list) == 0 and content_arguments:
-                a = extract_json_from_string(content_arguments)
-                if a is not None:
-                    try:
-                        content_arguments_json = json.loads(a)
-                        tool_calls_list.append(
-                            {
-                                "id": str(uuid.uuid4().hex),
-                                "name": content_arguments_json["name"],
-                                "arguments": json.dumps(
-                                    content_arguments_json["arguments"],
-                                    ensure_ascii=False,
-                                ),
-                            }
-                        )
-                    except Exception as e:
-                        bHasError = True
-                        response_message.append(a)
-                else:
-                    bHasError = True
-                    response_message.append(content_arguments)
-                if bHasError:
-                    self.logger.bind(tag=TAG).error(
-                        f"function call error: {content_arguments}"
-                    )
-
-            if not bHasError and len(tool_calls_list) > 0:
-                # Process direct_answer Virtual Tool
-                direct_answer_calls = [tc for tc in tool_calls_list if tc["name"] == "direct_answer"]
-                real_tool_calls = [tc for tc in tool_calls_list if tc["name"] != "direct_answer"]
-
-                if direct_answer_calls:
-                    self.logger.bind(tag=TAG).debug(
-                        f"Model selected direct_answer, streaming already played, write to dialogue history"
-                    )
-                    for tc in direct_answer_calls:
-                        da_response = self._extract_direct_answer_response(tc.get("arguments", "{}"))
-                        if da_response:
-                            # Flush unsent part in streaming buffer
-                            sent_len = tc.get("_da_sent", 0)
-                            remaining = da_response[sent_len:]
-                            if remaining:
-                                remaining = self._clean_response_garbage(remaining)
-                                if remaining:
-                                    self.tts.tts_text_queue.put(
-                                        TTSMessageDTO(
-                                            sentence_id=current_sentence_id,
-                                            sentence_type=SentenceType.MIDDLE,
-                                            content_type=ContentType.TEXT,
-                                            content_detail=remaining,
-                                        )
-                                    )
-                            # Write conversation history
-                            da_response = self._clean_response_garbage(da_response)
-                            self.tts.store_tts_text(current_sentence_id, da_response)
-                            self.dialogue.put(Message(role="assistant", content=da_response))
-
-                    if not real_tool_calls:
-                        if depth == 0:
+            for tc in direct_answer_calls:
+                da_response = self._extract_direct_answer_response(tc.get("arguments", "{}"))
+                if da_response:
+                    sent_len = tc.get("_da_sent", 0)
+                    remaining = da_response[sent_len:]
+                    if remaining:
+                        remaining = self._clean_response_garbage(remaining)
+                        if remaining:
                             self.tts.tts_text_queue.put(
                                 TTSMessageDTO(
                                     sentence_id=current_sentence_id,
-                                    sentence_type=SentenceType.LAST,
-                                    content_type=ContentType.ACTION,
+                                    sentence_type=SentenceType.MIDDLE,
+                                    content_type=ContentType.TEXT,
+                                    content_detail=remaining,
                                 )
                             )
-                        return
+                    da_response = self._clean_response_garbage(da_response)
+                    self.tts.store_tts_text(current_sentence_id, da_response)
+                    self.dialogue.put(Message(role="assistant", content=da_response))
 
-                    tool_calls_list = real_tool_calls  # pragma: no cover - mixed virtual/real tool edge
-
-            if not bHasError and len(tool_calls_list) > 0:
-                self.logger.bind(tag=TAG).debug(
-                    f"Detected {len(tool_calls_list)} tool calls"
-                )
-
-                # LLM text already broadcast in streaming stage
-                streamed_text = ""
-                if len(response_message) > 0:  # pragma: no cover - streamed pre-tool text edge
-                    streamed_text = "".join(response_message)
-                    self.tts.store_tts_text(current_sentence_id, streamed_text)
-                    self.dialogue.put(Message(role="assistant", content=streamed_text))
-                response_message.clear()
-
-                # Collect all tool call Future
-                futures_with_data = []
-                for tool_call_data in tool_calls_list:
-                    self.logger.bind(tag=TAG).debug(
-                        f"function_name={tool_call_data['name']}, function_id={tool_call_data['id']}, function_arguments={tool_call_data['arguments']}"
-                    )
-
-                    # Use common method to report tool call
-                    tool_input = json.loads(tool_call_data.get("arguments") or "{}")
-                    enqueue_tool_report(self, tool_call_data['name'], tool_input)
-
-                    future = asyncio.run_coroutine_threadsafe(
-                        self.func_handler.handle_llm_function_call(
-                            self, tool_call_data
-                        ),
-                        self.loop,
-                    )
-                    futures_with_data.append((future, tool_call_data, tool_input))
-
-                # Tool call timeout, configurable, default30seconds
-                tool_call_timeout = int(self.config.get("tool_call_timeout", 30))
-                # Wait for coroutine end (actual wait time is slowest one)
-                tool_results = []
-
-                for future, tool_call_data, tool_input in futures_with_data:
-                    try:
-                        result = future.result(timeout=tool_call_timeout)
-                        tool_results.append((result, tool_call_data))
-                        # Use public method to report tool call result
-                        enqueue_tool_report(self, tool_call_data['name'], tool_input, str(result.result) if result.result else None, report_tool_call=False)
-
-                    except Exception as e:
-                        self.logger.bind(tag=TAG).error(
-                            f"Tool call timeout orException: {tool_call_data['name']}, Error: {e}"
+            if not real_tool_calls:
+                if depth == 0:
+                    self.tts.tts_text_queue.put(
+                        TTSMessageDTO(
+                            sentence_id=current_sentence_id,
+                            sentence_type=SentenceType.LAST,
+                            content_type=ContentType.ACTION,
                         )
-                        # Return on timeoutErrorResponseAvoid whole flow stuck
-                        tool_results.append((
-                            ActionResponse(action=Action.ERROR, result="Oops, network has problem, try again later!"),
-                            tool_call_data
-                        ))
-                        # Report tool callError
-                        enqueue_tool_report(self, tool_call_data['name'], tool_input, str(e), report_tool_call=False)
+                    )
+                return True, real_tool_calls
 
-                # Unified handling of tool call results
-                if tool_results:
-                    self._handle_function_result(tool_results, depth=depth, streamed_text=streamed_text)
+        return False, real_tool_calls
 
-        # Store DialogueContent
+    def _execute_llm_tool_calls(self, tool_calls_list, depth, response_message, current_sentence_id):
+        self.logger.bind(tag=TAG).debug(
+            f"Detected {len(tool_calls_list)} tool calls"
+        )
+
+        streamed_text = ""
+        if len(response_message) > 0:
+            streamed_text = "".join(response_message)
+            self.tts.store_tts_text(current_sentence_id, streamed_text)
+            self.dialogue.put(Message(role="assistant", content=streamed_text))
+        response_message.clear()
+
+        futures_with_data = []
+        for tool_call_data in tool_calls_list:
+            self.logger.bind(tag=TAG).debug(
+                f"function_name={tool_call_data['name']}, function_id={tool_call_data['id']}, function_arguments={tool_call_data['arguments']}"
+            )
+
+            tool_input = json.loads(tool_call_data.get("arguments") or "{}")
+            enqueue_tool_report(self, tool_call_data['name'], tool_input)
+
+            future = asyncio.run_coroutine_threadsafe(
+                self.func_handler.handle_llm_function_call(
+                    self, tool_call_data
+                ),
+                self.loop,
+            )
+            futures_with_data.append((future, tool_call_data, tool_input))
+
+        tool_call_timeout = int(self.config.get("tool_call_timeout", 30))
+        tool_results = []
+
+        for future, tool_call_data, tool_input in futures_with_data:
+            try:
+                result = future.result(timeout=tool_call_timeout)
+                tool_results.append((result, tool_call_data))
+                enqueue_tool_report(self, tool_call_data['name'], tool_input, str(result.result) if result.result else None, report_tool_call=False)
+
+            except Exception as e:
+                self.logger.bind(tag=TAG).error(
+                    f"Tool call timeout or Exception: {tool_call_data['name']}, Error: {e}"
+                )
+                tool_results.append((
+                    ActionResponse(action=Action.ERROR, result="Oops, network has problem, try again later!"),
+                    tool_call_data
+                ))
+                enqueue_tool_report(self, tool_call_data['name'], tool_input, str(e), report_tool_call=False)
+
+        if tool_results:
+            self._handle_function_result(tool_results, depth=depth, streamed_text=streamed_text)
+
+    def _finish_chat_session(self, current_sentence_id, response_message, depth):
         if len(response_message) > 0:
             text_buff = "".join(response_message)
             self.tts.store_tts_text(current_sentence_id, text_buff)
@@ -2116,13 +1898,441 @@ class ConnectionHandler:
                     content_type=ContentType.ACTION,
                 )
             )
-            # UselambdaLazy compute, only whenDEBUGExecute only at levelget_llm_dialogue()
             self.logger.bind(tag=TAG).debug(
                 lambda: json.dumps(
                     self.dialogue.get_llm_dialogue(), indent=4, ensure_ascii=False
                 )
             )
 
+    def _init_chat_session(self, query, depth):
+        if depth == 0:
+            current_sentence_id = str(uuid.uuid4().hex)
+            self.sentence_id = current_sentence_id
+            self.dialogue.put(Message(role="user", content=query))
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=current_sentence_id,
+                    sentence_type=SentenceType.FIRST,
+                    content_type=ContentType.ACTION,
+                )
+            )
+        else:
+            current_sentence_id = self.sentence_id
+
+        MAX_DEPTH = 5
+        force_final_answer = False
+        if depth >= MAX_DEPTH:
+            self.logger.bind(tag=TAG).debug(
+                f"Max tool call depth {MAX_DEPTH} reached, force answer based on existing info"
+            )
+            force_final_answer = True
+            self.dialogue.put(
+                Message(
+                    role="user",
+                    content="[System Prompt] Max tool call limit reached. Based on all info obtained so far, give final answer directly. Do not try to call any more tools.",
+                )
+            )
+        return current_sentence_id, force_final_answer
+
+    def _select_chat_functions(self, depth, force_final_answer):
+        functions = None
+        if (
+            self.intent_type == "function_call"
+            and hasattr(self, "func_handler")
+            and not force_final_answer
+        ):
+            functions = list(self.func_handler.get_functions())
+            if functions is not None and depth == 0:
+                functions.append(DIRECT_ANSWER_TOOL)
+        return functions
+
+    def _query_chat_memory(self, query):
+        if self.memory is not None and query:
+            future = asyncio.run_coroutine_threadsafe(
+                self.memory.query_memory(query), self.loop
+            )
+            return future.result()
+        return None
+
+    def _fetch_llm_responses(self, query, depth, functions, memory_str):
+        if self.intent_type == "function_call" and functions is not None:
+            return self.llm.response_with_functions(
+                self.session_id,
+                self.dialogue.get_llm_dialogue_with_memory(
+                    memory_str, self.config.get("voiceprint", {})
+                ),
+                functions=functions,
+            )
+        else:
+            return self.llm.response(
+                self.session_id,
+                self.dialogue.get_llm_dialogue_with_memory(
+                    memory_str, self.config.get("voiceprint", {})
+                ),
+            )
+
+    def _init_chat_session(self, query, depth):
+        if query is not None:
+            self.logger.bind(tag=TAG).info(f"LLM received user message: {query}")
+
+        if self._google_live_mode_configured():
+            return None, None, True
+
+        if depth == 0:
+            current_sentence_id = str(uuid.uuid4().hex)
+            self.sentence_id = current_sentence_id
+            self.dialogue.put(Message(role="user", content=query))
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=current_sentence_id,
+                    sentence_type=SentenceType.FIRST,
+                    content_type=ContentType.ACTION,
+                )
+            )
+        else:
+            current_sentence_id = self.sentence_id
+
+        MAX_DEPTH = 5
+        force_final_answer = False
+        if depth >= MAX_DEPTH:
+            self.logger.bind(tag=TAG).debug(
+                f"Max tool call depth {MAX_DEPTH} reached, force answer based on existing info"
+            )
+            force_final_answer = True
+            self.dialogue.put(
+                Message(
+                    role="user",
+                    content="[System Prompt] Max tool call limit reached. Based on all info obtained so far, give final answer directly. Do not try to call any more tools.",
+                )
+            )
+        return current_sentence_id, force_final_answer, False
+
+    def _select_chat_functions(self, depth, force_final_answer):
+        functions = None
+        if (
+            self.intent_type == "function_call"
+            and hasattr(self, "func_handler")
+            and not force_final_answer
+        ):
+            functions = list(self.func_handler.get_functions())
+            if functions is not None and depth == 0:
+                functions.append(DIRECT_ANSWER_TOOL)
+        return functions
+
+    def _fetch_llm_responses_with_memory(self, query, depth, functions):
+        memory_str = None
+        if self.memory is not None and query:
+            future = asyncio.run_coroutine_threadsafe(
+                self.memory.query_memory(query), self.loop
+            )
+            memory_str = future.result()
+
+        if self.intent_type == "function_call" and functions is not None:
+            return self.llm.response_with_functions(
+                self.session_id,
+                self.dialogue.get_llm_dialogue_with_memory(
+                    memory_str, self.config.get("voiceprint", {})
+                ),
+                functions=functions,
+            )
+        else:
+            return self.llm.response(
+                self.session_id,
+                self.dialogue.get_llm_dialogue_with_memory(
+                    memory_str, self.config.get("voiceprint", {})
+                ),
+            )
+
+    def _parse_text_tool_calls_fallback(self, content_arguments, response_message):
+        tool_calls_list = []
+        bHasError = False
+        if content_arguments:
+            a = extract_json_from_string(content_arguments)
+            if a is not None:
+                try:
+                    content_arguments_json = json.loads(a)
+                    tool_calls_list.append(
+                        {
+                            "id": str(uuid.uuid4().hex),
+                            "name": content_arguments_json["name"],
+                            "arguments": json.dumps(
+                                content_arguments_json["arguments"],
+                                ensure_ascii=False,
+                            ),
+                        }
+                    )
+                except Exception as e:
+                    bHasError = True
+                    response_message.append(a)
+            else:
+                bHasError = True
+                response_message.append(content_arguments)
+            if bHasError:
+                self.logger.bind(tag=TAG).error(
+                    f"function call error: {content_arguments}"
+                )
+        return tool_calls_list, bHasError
+
+    def _stream_function_call_item(self, response, content_arguments, tool_calls_list, current_sentence_id, tool_call_flag):
+        content, tools_call = response
+        if "content" in response:
+            content = response["content"]
+            tools_call = None
+        if content is not None and len(content) > 0:
+            content_arguments[0] += content
+
+        if not tool_call_flag[0] and content_arguments[0].startswith("<tool_call>"):
+            tool_call_flag[0] = True
+
+        if tools_call is not None and len(tools_call) > 0:
+            tool_call_flag[0] = True
+            self._merge_tool_calls(tool_calls_list, tools_call)
+
+        _DA_STREAM_BUFFER = 5
+        for tc in tool_calls_list:
+            if tc["name"] == "direct_answer" and tc.get("arguments"):
+                da_text = self._extract_direct_answer_response(tc["arguments"])
+                sent_len = tc.get("_da_sent", 0)
+                if da_text and len(da_text) > sent_len:
+                    safe_end = max(sent_len, len(da_text) - _DA_STREAM_BUFFER)
+                    if safe_end > sent_len:
+                        new_part = da_text[sent_len:safe_end]
+                        new_part = self._clean_response_garbage(new_part)
+                        if new_part:
+                            tc["_da_sent"] = safe_end
+                            self.tts.tts_text_queue.put(
+                                TTSMessageDTO(
+                                    sentence_id=current_sentence_id,
+                                    sentence_type=SentenceType.MIDDLE,
+                                    content_type=ContentType.TEXT,
+                                    content_detail=new_part,
+                                )
+                            )
+        return content
+
+    def _stream_plain_text_item(self, content, response_message, current_sentence_id, emotion_flag, tool_call_flag):
+        if emotion_flag[0] and content is not None and content.strip():
+            if (self.features or {}).get("emoji", True):
+                asyncio.run_coroutine_threadsafe(
+                    textUtils.get_emotion(self, content),
+                    self.loop,
+                )
+            emotion_flag[0] = False
+
+        if content is not None and len(content) > 0:
+            if not tool_call_flag[0]:
+                response_message.append(content)
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.MIDDLE,
+                        content_type=ContentType.TEXT,
+                        content_detail=content,
+                    )
+                )
+
+    def _stream_llm_responses(self, llm_responses, functions, current_sentence_id, response_message):
+        tool_call_flag = [False]
+        tool_calls_list = []
+        content_arguments = [""]
+        emotion_flag = [True]
+
+        try:
+            for response in llm_responses:
+                if self.client_abort:
+                    break
+                content = None
+                if self.intent_type == "function_call" and functions is not None:
+                    content = self._stream_function_call_item(
+                        response, content_arguments, tool_calls_list, current_sentence_id, tool_call_flag
+                    )
+                else:
+                    content = response
+
+                self._stream_plain_text_item(
+                    content, response_message, current_sentence_id, emotion_flag, tool_call_flag
+                )
+        except Exception as e:
+            self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=current_sentence_id,
+                    sentence_type=SentenceType.MIDDLE,
+                    content_type=ContentType.TEXT,
+                    content_detail=get_system_error_response(self.config),
+                )
+            )
+            return None, True
+
+        bHasError = False
+        if tool_call_flag[0]:
+            if len(tool_calls_list) == 0 and content_arguments[0]:
+                tool_calls_list, bHasError = self._parse_text_tool_calls_fallback(content_arguments[0], response_message)
+
+        return (tool_call_flag[0], tool_calls_list, bHasError), False
+
+    def _process_direct_answer_tool_calls(self, tool_calls_list, current_sentence_id, depth):
+        direct_answer_calls = [tc for tc in tool_calls_list if tc["name"] == "direct_answer"]
+        real_tool_calls = [tc for tc in tool_calls_list if tc["name"] != "direct_answer"]
+
+        if direct_answer_calls:
+            self.logger.bind(tag=TAG).debug(
+                f"Model selected direct_answer, streaming already played, write to dialogue history"
+            )
+            for tc in direct_answer_calls:
+                da_response = self._extract_direct_answer_response(tc.get("arguments", "{}"))
+                if da_response:
+                    sent_len = tc.get("_da_sent", 0)
+                    remaining = da_response[sent_len:]
+                    if remaining:
+                        remaining = self._clean_response_garbage(remaining)
+                        if remaining:
+                            self.tts.tts_text_queue.put(
+                                TTSMessageDTO(
+                                    sentence_id=current_sentence_id,
+                                    sentence_type=SentenceType.MIDDLE,
+                                    content_type=ContentType.TEXT,
+                                    content_detail=remaining,
+                                )
+                            )
+                    da_response = self._clean_response_garbage(da_response)
+                    self.tts.store_tts_text(current_sentence_id, da_response)
+                    self.dialogue.put(Message(role="assistant", content=da_response))
+
+            if not real_tool_calls:
+                if depth == 0:
+                    self.tts.tts_text_queue.put(
+                        TTSMessageDTO(
+                            sentence_id=current_sentence_id,
+                            sentence_type=SentenceType.LAST,
+                            content_type=ContentType.ACTION,
+                        )
+                    )
+                return True, real_tool_calls
+
+        return False, real_tool_calls
+
+    def _execute_llm_tool_calls(self, tool_calls_list, depth, response_message, current_sentence_id):
+        self.logger.bind(tag=TAG).debug(
+            f"Detected {len(tool_calls_list)} tool calls"
+        )
+
+        streamed_text = ""
+        if len(response_message) > 0:
+            streamed_text = "".join(response_message)
+            self.tts.store_tts_text(current_sentence_id, streamed_text)
+            self.dialogue.put(Message(role="assistant", content=streamed_text))
+        response_message.clear()
+
+        futures_with_data = []
+        for tool_call_data in tool_calls_list:
+            self.logger.bind(tag=TAG).debug(
+                f"function_name={tool_call_data['name']}, function_id={tool_call_data['id']}, function_arguments={tool_call_data['arguments']}"
+            )
+
+            tool_input = json.loads(tool_call_data.get("arguments") or "{}")
+            enqueue_tool_report(self, tool_call_data['name'], tool_input)
+
+            future = asyncio.run_coroutine_threadsafe(
+                self.func_handler.handle_llm_function_call(
+                    self, tool_call_data
+                ),
+                self.loop,
+            )
+            futures_with_data.append((future, tool_call_data, tool_input))
+
+        tool_call_timeout = int(self.config.get("tool_call_timeout", 30))
+        tool_results = []
+
+        for future, tool_call_data, tool_input in futures_with_data:
+            try:
+                result = future.result(timeout=tool_call_timeout)
+                tool_results.append((result, tool_call_data))
+                enqueue_tool_report(self, tool_call_data['name'], tool_input, str(result.result) if result.result else None, report_tool_call=False)
+
+            except Exception as e:
+                self.logger.bind(tag=TAG).error(
+                    f"Tool call timeout or Exception: {tool_call_data['name']}, Error: {e}"
+                )
+                tool_results.append((
+                    ActionResponse(action=Action.ERROR, result="Oops, network has problem, try again later!"),
+                    tool_call_data
+                ))
+                enqueue_tool_report(self, tool_call_data['name'], tool_input, str(e), report_tool_call=False)
+
+        if tool_results:
+            self._handle_function_result(tool_results, depth=depth, streamed_text=streamed_text)
+
+    def _finish_chat_session(self, current_sentence_id, response_message, depth):
+        if len(response_message) > 0:
+            text_buff = "".join(response_message)
+            self.tts.store_tts_text(current_sentence_id, text_buff)
+            self.dialogue.put(Message(role="assistant", content=text_buff))
+
+        if depth == 0:
+            self.tts.tts_text_queue.put(
+                TTSMessageDTO(
+                    sentence_id=current_sentence_id,
+                    sentence_type=SentenceType.LAST,
+                    content_type=ContentType.ACTION,
+                )
+            )
+            self.logger.bind(tag=TAG).debug(
+                lambda: json.dumps(
+                    self.dialogue.get_llm_dialogue(), indent=4, ensure_ascii=False
+                )
+            )
+
+    def chat(self, query, depth=0):
+        current_sentence_id, force_final_answer, live_configured = self._init_chat_session(query, depth)
+        if live_configured:
+            return None
+
+        functions = self._select_chat_functions(depth, force_final_answer)
+        response_message = []
+
+        try:
+            llm_responses = self._fetch_llm_responses_with_memory(query, depth, functions)
+        except Exception as e:
+            self.logger.bind(tag=TAG).error(f"LLM processing error {query}: {e}")
+            if depth == 0 and self.tts is not None:
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.LAST,
+                        content_type=ContentType.ACTION,
+                    )
+                )
+            return None
+
+        stream_res, stream_error = self._stream_llm_responses(
+            llm_responses, functions, current_sentence_id, response_message
+        )
+        if stream_error:
+            if depth == 0:
+                self.tts.tts_text_queue.put(
+                    TTSMessageDTO(
+                        sentence_id=current_sentence_id,
+                        sentence_type=SentenceType.LAST,
+                        content_type=ContentType.ACTION,
+                    )
+                )
+            return None
+
+        tool_call_flag, tool_calls_list, bHasError = stream_res
+
+        if tool_call_flag and not bHasError and len(tool_calls_list) > 0:
+            done, real_tool_calls = self._process_direct_answer_tool_calls(
+                tool_calls_list, current_sentence_id, depth
+            )
+            if done:
+                return True
+            if real_tool_calls:
+                self._execute_llm_tool_calls(
+                    real_tool_calls, depth, response_message, current_sentence_id
+                )
+
+        self._finish_chat_session(current_sentence_id, response_message, depth)
         return True
 
     def _handle_function_result(self, tool_results, depth, streamed_text=""):
